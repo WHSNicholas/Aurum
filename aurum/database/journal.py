@@ -30,7 +30,7 @@ from uuid import UUID
 # Aurum imports
 from aurum.database.bank_feeds import feed_snapshot
 from aurum.database.transactions import from_sqlite_dollars, load_transactions, to_sqlite_dollars
-from aurum.finance.accounts import AccountRegistry, AccountType
+from aurum.finance.accounts import Account, AccountRegistry, AccountType
 from aurum.finance.budget import BudgetSettings, validate_budget_labels
 from aurum.finance.journal import AccountInvestmentDetails, InvestmentDetails, JournalEntry, JournalLine
 from aurum.finance.investments import validate_investment_change
@@ -120,12 +120,16 @@ def load_journal_entries(
     treatment = "i.kind, i.cost_basis" if classified else "NULL, NULL"
     if classified:
         join += " LEFT JOIN journal_account_investments i ON i.journal_row_id = j.id"
-    return _entries_from_rows(connection, connection.execute(
+    # Keep orphaned source links visible to validation and read the original bank evidence in the same query.
+    return _entries_from_rows(connection.execute(
         f"""
         SELECT j.journal_entry_id, j.line_number, j.date,
                j.account_id, j.debit, j.credit, j.transaction_id, j.description, j.effective_date,
-               j.security_id, j.units, j.unit_price, j.fees, {label}, {treatment}
-        FROM journal j {join} WHERE j.status = 'posted'
+               j.security_id, j.units, j.unit_price, j.fees, {label}, {treatment},
+               t.account_id, t.amount, t.description, t.effective_date
+        FROM journal j {join}
+        LEFT JOIN transactions t ON t.transaction_id = j.transaction_id
+        WHERE j.status = 'posted'
         ORDER BY j.date, j.journal_entry_id, j.line_number
         """
     ), accounts, securities=securities)
@@ -264,12 +268,13 @@ def _write_entry(
 
 
 def _entries_from_rows(
-    connection: sqlite3.Connection, rows: sqlite3.Cursor, accounts: AccountRegistry,
+    rows: sqlite3.Cursor, accounts: AccountRegistry,
     *, securities: SecurityRegistry | None = None,
 ) -> list[JournalEntry]:
     """
     Validate grouped posting rows while retaining original entry UUIDs and line order.
     """
+    by_id = {account.id: account for account in accounts.accounts.values()}
     grouped = {}
     for row in rows:
         grouped.setdefault(row[0], []).append(row)
@@ -280,24 +285,25 @@ def _entries_from_rows(
             raise ValueError("Journal line numbers must be consecutive from one")
         if any(row[2] != entry_date for row in postings):
             raise ValueError("All rows of an entry must share its date")
+        # JournalEntry validates each nested posting. Supply its raw fields to avoid constructing it twice.
         lines = tuple(
-            JournalLine(
+            dict(
                 account_id=row[3], debit=from_sqlite_dollars(row[4]), credit=from_sqlite_dollars(row[5]),
                 transaction_id=row[6], description=row[7], effective_date=row[8],
                 budget_category=row[13],
-                investment=InvestmentDetails(
+                investment=dict(
                     security_id=row[9], units=row[10], unit_price=row[11], fees=row[12],
                 ) if any(value is not None for value in row[9:13]) else None,
-                account_investment=AccountInvestmentDetails(
+                account_investment=dict(
                     kind=row[14], cost_basis=from_sqlite_dollars(row[15]) if row[15] is not None else None,
                 ) if row[14] is not None else None,
             )
             for row in postings
         )
-        entry = JournalEntry(
-            id=identifier, date=entry_date, lines=lines,
-        )
-        _check_journal_sources(connection, entry, accounts)
+        entry = JournalEntry.model_validate({"id": identifier, "date": entry_date, "lines": lines})
+        for line, row in zip(entry.lines, postings, strict=True):
+            source = row[16:20] if row[16] is not None else None
+            _check_posting(line, by_id.get(line.account_id), source)
         if securities is not None:
             _check_investment_securities(entry, securities)
         entries.append(entry)
@@ -335,50 +341,54 @@ def _check_journal_sources(
     connection: sqlite3.Connection, entry: JournalEntry, accounts: AccountRegistry
 ) -> None:
     """
-    Require known accounts and check each linked statement line against its full bank posting.
-
-    Source amount signs currently describe asset bank accounts: an inflow is a debit and an outflow is
-    a credit. Other statement types need an agreed sign convention before they can supply source links.
-    Journal and statement dates may differ, as a transfer can appear on different days at each bank.
+    Read current statement evidence within the caller's transaction before accepting new postings.
     """
-    # Account references
     by_id = {account.id: account for account in accounts.accounts.values()}
     for line in entry.lines:
-        if line.account_id not in by_id:
-            raise ValueError(f"Unknown journal account: {line.account_id}")
-        account = by_id[line.account_id]
-        if line.investment is not None and (
-            account.account_type != AccountType.ASSET or account.bank_details is not None
-        ):
-            raise ValueError("Investment units require a non-bank asset account")
-        if line.account_investment is not None and (
-            account.account_type != AccountType.ASSET or account.bank_details is not None
-        ):
-            raise ValueError("Whole-account investment treatment requires a non-bank asset account")
-        if line.transaction_id is None:
-            continue
+        source = None
+        if line.transaction_id is not None:
+            source = connection.execute(
+                "SELECT account_id, amount, description, effective_date "
+                "FROM transactions WHERE transaction_id = ?",
+                (str(line.transaction_id),),
+            ).fetchone()
+        _check_posting(line, by_id.get(line.account_id), source)
 
-        # Statement evidence
-        if account.account_type != AccountType.ASSET or account.bank_details is None:
-            raise ValueError("Statement links currently support asset bank accounts only")
-        source = connection.execute(
-            "SELECT account_id, amount, description, effective_date "
-            "FROM transactions WHERE transaction_id = ?",
-            (str(line.transaction_id),),
-        ).fetchone()
-        if source is None:
-            raise ValueError(f"Unknown source transaction: {line.transaction_id}")
-        if UUID(source[0]) != line.account_id:
-            raise ValueError("The journal line and its source transaction must use the same account")
-        if line.description != source[2]:
-            raise ValueError("A source-linked journal line must retain the exact statement description")
-        effective_date = line.effective_date.isoformat() if line.effective_date is not None else None
-        if effective_date != source[3]:
-            raise ValueError("A source-linked journal line must retain the exact source effective date")
-        # Choose the nonzero side without rounding a subtraction through Decimal's current precision.
-        amount = line.debit if line.debit > 0 else line.credit.copy_negate()
-        if amount != from_sqlite_dollars(source[1]):
-            raise ValueError("The journal line must match its source transaction's full signed amount")
+
+def _check_posting(line: JournalLine, account: Account | None, source: tuple | sqlite3.Row | None) -> None:
+    """
+    Check the posting's account and original bank evidence on both reads and writes.
+
+    Asset bank inflows are debits and outflows are credits. The journal date may differ from the bank date.
+    """
+    if account is None:
+        raise ValueError(f"Unknown journal account: {line.account_id}")
+    if line.investment is not None and (
+        account.account_type != AccountType.ASSET or account.bank_details is not None
+    ):
+        raise ValueError("Investment units require a non-bank asset account")
+    if line.account_investment is not None and (
+        account.account_type != AccountType.ASSET or account.bank_details is not None
+    ):
+        raise ValueError("Whole-account investment treatment requires a non-bank asset account")
+    if line.transaction_id is None:
+        return
+    if account.account_type != AccountType.ASSET or account.bank_details is None:
+        raise ValueError("Statement links currently support asset bank accounts only")
+    if source is None:
+        raise ValueError(f"Unknown source transaction: {line.transaction_id}")
+    account_id, stored_amount, description, stored_date = source
+    if UUID(account_id) != line.account_id:
+        raise ValueError("The journal line and its source transaction must use the same account")
+    if line.description != description:
+        raise ValueError("A source-linked journal line must retain the exact statement description")
+    effective_date = line.effective_date.isoformat() if line.effective_date is not None else None
+    if effective_date != stored_date:
+        raise ValueError("A source-linked journal line must retain the exact source effective date")
+    # Choose the nonzero side without rounding a subtraction through Decimal's current precision.
+    amount = line.debit if line.debit > 0 else line.credit.copy_negate()
+    if amount != from_sqlite_dollars(stored_amount):
+        raise ValueError("The journal line must match its source transaction's full signed amount")
 
 
 def _save_budget_label(connection: sqlite3.Connection, row_id: int, category: str | None) -> None:

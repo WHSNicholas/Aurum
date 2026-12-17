@@ -20,7 +20,7 @@ from html import escape
 import re
 
 from pydantic import ValidationError
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QRegion
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QFrame, QHBoxLayout,
@@ -287,8 +287,16 @@ class BudgetForm(QWidget):
         Select an initial or requested planning month without creating targets or emitting a change.
         """
         _valid_month(month)
+        if month == self._month:
+            return
+        self._close_accounts()
         self._month = month
-        self._build_tables()
+        targets = _raw_targets(self.data, month)
+        # Categories and links are global. Only the amounts and their summary follow the month.
+        for key, editor in self.amounts.items():
+            with QSignalBlocker(editor):
+                editor.setText(_target_text(targets.get(key)))
+        self._summarise()
 
     def summary_info(self) -> dict[str, object]:
         """
@@ -309,8 +317,7 @@ class BudgetForm(QWidget):
         """
         Restore category selection without letting an older view state change the reporting month.
         """
-        self.selected_key = state.get("category")
-        self._build_tables()
+        self._select_key(state.get("category"))
         self._restore_scroll(state.get("scroll", {}))
 
     def eventFilter(self, watched, event) -> bool:

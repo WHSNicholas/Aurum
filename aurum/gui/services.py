@@ -16,7 +16,7 @@ from contextlib import closing
 from dataclasses import asdict
 from decimal import Decimal
 from datetime import date
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 import sqlite3
 from uuid import uuid4
@@ -33,8 +33,8 @@ from aurum.database.reviews import (
 )
 from aurum.finance.accounts import AccountType, load_accounts
 from aurum.finance.budget import (
-    BudgetSettings, budget_transaction_counts,
-    project_budget_entry, _validate_settings as validate_budget_settings,
+    BudgetProjector, BudgetSettings, budget_transaction_counts,
+    _validate_settings as validate_budget_settings,
 )
 from aurum.finance.dates import reporting_month
 from aurum.finance.investments import holdings_as_of, price_symbol
@@ -50,7 +50,7 @@ from aurum.workflows.security_validation import validate_security_symbols
 from aurum.workflows.editing import apply_journal_edit, editor_snapshot, load_journal_edit
 from aurum.workflows.opening import load_bank_openings, save_bank_opening
 from aurum.workflows.journal import (
-    DEFAULT_MODEL, journal_snapshot, learn_from_reviews, process_journal,
+    DEFAULT_MODEL, JournalRead, journal_snapshot, learn_from_reviews, process_journal,
 )
 from aurum.workflows.market_history import update_market_history
 from aurum.workflows.reports import (
@@ -101,9 +101,9 @@ class WorkspaceService:
         if connection_token:
             self._bank_connections.pop(connection_token, None)
 
-    def snapshot(self, month: str) -> dict:
+    def snapshot(self, month: str, *, include_activity: bool = False, cancelled=None) -> dict:
         """
-        Read one consistent accounting view and safe connection metadata without altering the workspace.
+        Read the working month and, if visible, full activity from the same read-only transaction.
         """
         period = resolve_period([], month=month)
         missing = [
@@ -112,7 +112,7 @@ class WorkspaceService:
         ]
         if not self.database.is_file():
             missing.append("data/aurum.sqlite3")
-        result = {
+        result: dict = {
             "ready": False, "missing_files": missing, "month": month,
             "period_start": period.start_date.isoformat(), "period_end": period.end_date.isoformat(),
             "cutoff": period.cutoff.isoformat(),
@@ -147,18 +147,18 @@ class WorkspaceService:
                     result["missing_files"].append("database tables")
                     result["error"] = "Create the missing workspace tables before importing or processing."
                     return result
+                journal = JournalRead(connection, accounts, securities)
                 result.update(journal_snapshot(
                     connection, accounts, period=period, securities=securities, budget=budget,
+                    snapshot=journal,
                 ))
-                from aurum.database.bank_feeds import feed_snapshot
-                result["bank_feed"] = feed_snapshot(connection)
-                result["bank_feed"]["connection_error"] = self._bank_sync_error
+                result["bank_feed"] = {**journal.feed, "connection_error": self._bank_sync_error}
                 result["bank_feed"]["review_conflicts"] = [
                     item for item in result["bank_feed"].get("conflicts", [])
                     if str(item.get("review_date") or item.get("date") or "") <= period.cutoff.isoformat()
                 ]
                 _add_feed_sources(result, result["bank_feed"])
-                entries = load_journal_entries(connection, accounts, securities=securities)
+                entries = journal.entries
                 symbols = {}
                 for holding in holdings_as_of(entries, period.cutoff):
                     security = securities.by_id(holding.security_id)
@@ -178,8 +178,9 @@ class WorkspaceService:
                     opening_entry_ids=opening_ids,
                 )
                 budget_report = reports.budget_report
+                project = _activity_projector(journal, accounts, budget, opening_ids, reuse=include_activity)
                 result["budget_reviews"] = _budget_review_items(
-                    budget_report, entries, accounts, budget, opening_ids,
+                    budget_report, journal, accounts, budget, project,
                 )
                 result["budget_provisional"] = bool(budget_report.issues)
                 result["financials"] = {
@@ -207,7 +208,7 @@ class WorkspaceService:
                 except Exception as error:
                     from aurum.gui.background import error_message
                     result["investment_reviews_error"] = error_message(error)
-                _add_budget_statuses(result, entries, accounts, budget, opening_ids, period.cutoff)
+                _add_budget_statuses(result, entries, project, period.cutoff)
                 import_rows = [
                     dict(zip(("source_hash", "source_file", "imported_at", "parsed_count", "inserted_count"), row))
                     for row in connection.execute(
@@ -221,6 +222,16 @@ class WorkspaceService:
                         key: value for key, value in record.items() if key != "source_hash"
                     })
                 result["imports"] = list(history.values())
+                if include_activity:
+                    # A cancelled or unavailable history must leave the valid monthly view usable.
+                    try:
+                        result["activity"] = self._activity_history(
+                            connection, accounts, securities, budget, settings, journal, project, cancelled,
+                        )
+                    except Exception as error:
+                        from aurum.gui.background import error_message
+                        result["activity"] = None
+                        result["activity_error"] = error_message(error)
             result["statement_completion"] = statement_completion(
                 month, accounts, self.data / "bank_statements", import_rows,
                 metadata_cache=self._statement_metadata,
@@ -457,32 +468,45 @@ class WorkspaceService:
         """
         Read the activity lists together without widening the workspace's reporting period.
         """
-        from aurum.database.bank_feeds import feed_snapshot
         accounts, securities, budget = self._models()
         settings = load_report_settings(self.config / "reports.yaml", accounts)
         with closing(self._connection(read_only=True)) as connection:
             connection.execute("BEGIN")
-            activity = journal_snapshot(connection, accounts, securities=securities, budget=budget)
-            if cancelled():
-                return {}
-            feed = feed_snapshot(connection)
-            feed["connection_error"] = self._bank_sync_error
-            activity["bank_feed"] = feed
-            _add_feed_sources(activity, feed)
-            entries = load_journal_entries(connection, accounts, securities=securities)
-            opening_ids = load_opening_entry_ids(connection)
-            activity["budget_reviews"] = _budget_review_items(None, entries, accounts, budget, opening_ids)
-            _add_budget_statuses(activity, entries, accounts, budget, opening_ids, None)
-            activity["investment_reviews_error"] = ""
-            try:
-                activity["investment_reviews"] = investment_review_items(
-                    connection, accounts, settings, None, entries=entries,
-                )
-            except (ValueError, sqlite3.Error) as error:
-                from aurum.gui.background import error_message
-                activity["investment_reviews"] = []
-                activity["investment_reviews_error"] = error_message(error)
-        return {} if cancelled() else {"activity": activity}
+            journal = JournalRead(connection, accounts, securities)
+            openings = load_opening_entry_ids(connection)
+            project = _activity_projector(journal, accounts, budget, openings, reuse=True)
+            activity = self._activity_history(
+                connection, accounts, securities, budget, settings, journal, project, cancelled,
+            )
+        return {} if activity is None else {"activity": activity}
+
+    def _activity_history(
+        self, connection, accounts, securities, budget, settings, journal, project, cancelled,
+    ) -> dict | None:
+        """
+        Build independent All rows with unrestricted dates, claims and feed conflicts.
+        """
+        if cancelled and cancelled():
+            return None
+        activity = journal_snapshot(
+            connection, accounts, securities=securities, budget=budget, snapshot=journal,
+        )
+        if cancelled and cancelled():
+            return None
+        activity["bank_feed"] = {**journal.feed, "connection_error": self._bank_sync_error}
+        _add_feed_sources(activity, activity["bank_feed"])
+        activity["budget_reviews"] = _budget_review_items(None, journal, accounts, budget, project)
+        _add_budget_statuses(activity, journal.entries, project, None)
+        activity["investment_reviews_error"] = ""
+        try:
+            activity["investment_reviews"] = investment_review_items(
+                connection, accounts, settings, None, entries=journal.entries,
+            )
+        except (ValueError, sqlite3.Error) as error:
+            from aurum.gui.background import error_message
+            activity["investment_reviews"] = []
+            activity["investment_reviews_error"] = error_message(error)
+        return None if cancelled and cancelled() else activity
 
     def _load_analysis(self, month: str, cancelled) -> dict:
         """
@@ -843,22 +867,34 @@ def _workspace_appearance(settings: ReportSettings) -> dict:
     }
 
 
-def _budget_review_items(report, entries, accounts, budget, opening_ids) -> list[dict]:
+def _activity_projector(journal: JournalRead, accounts, budget, opening_ids, *, reuse: bool):
+    """
+    Reuse role lookups throughout the read. Only All needs every projection again for Journal statuses.
+    """
+    projector = BudgetProjector(accounts, budget)
+
+    def project(identifier):
+        """
+        Classify one posted event against this read's saved opening identities.
+        """
+        return projector(journal.by_entry[identifier], opening=identifier in opening_ids)
+
+    return cache(project) if reuse else project
+
+
+def _budget_review_items(report, journal: JournalRead, accounts, budget, project) -> list[dict]:
     """
     Expose unresolved cash events through the cutoff without manufacturing saved questions.
     """
-    by_id = {str(entry.id): entry for entry in entries}
     definitions = {account.id: account for account in accounts.accounts.values()}
     names = {identifier: account.name for identifier, account in definitions.items()}
     result = []
     issues = list(report.issues) if report else []
-    for entry in entries:
+    for entry in journal.entries:
         if report is None or entry.date < report.start_date:
-            issues.extend(project_budget_entry(
-                entry, accounts, budget, opening=entry.id in opening_ids,
-            ).issues)
+            issues.extend(project(entry.id).issues)
     for issue in issues:
-        entry = by_id.get(str(issue.entry_id))
+        entry = journal.by_entry.get(issue.entry_id)
         if entry is None:
             continue
         card = {
@@ -881,7 +917,7 @@ def _budget_review_items(report, entries, accounts, budget, opening_ids) -> list
     return result
 
 
-def _add_budget_statuses(snapshot: dict, entries, accounts, budget, opening_ids, cutoff: date | None) -> None:
+def _add_budget_statuses(snapshot: dict, entries, project, cutoff: date | None) -> None:
     """
     Classify Journal rows directly from complete events without rebuilding monthly impact previews.
 
@@ -889,7 +925,6 @@ def _add_budget_statuses(snapshot: dict, entries, accounts, budget, opening_ids,
     status while their zero contribution preserves the report's existing residual Savings calculation.
     """
     by_id = {str(entry.id): entry for entry in entries}
-    openings = {str(identifier) for identifier in opening_ids}
     for record in snapshot.get("entries", ()):
         identifier = str(record.get("journal_entry_id") or "")
         entry = by_id.get(identifier)
@@ -902,7 +937,7 @@ def _add_budget_statuses(snapshot: dict, entries, accounts, budget, opening_ids,
             record["budget_tooltip"] = f"Accounting date is after {cutoff.isoformat()}."
             continue
         try:
-            projection = project_budget_entry(entry, accounts, budget, opening=identifier in openings)
+            projection = project(entry.id)
         except ValueError as error:
             record["budget_tooltip"] = str(error)
             continue

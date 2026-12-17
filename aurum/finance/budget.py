@@ -15,7 +15,7 @@ issues instead of being silently excluded. Targets retain exact monthly amounts 
 
 # %% 0. Preamble ---------------------------------------------------------------------------------------------
 # Imports
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from datetime import date
 from decimal import Decimal
 from hashlib import sha256
@@ -395,7 +395,7 @@ class BudgetImpactCalculator:
             self._months.setdefault(f"{year:04d}-{month:02d}", []).append(entry)
         self._reports = {}
         self._empty_reports = {}
-        _validate_settings(self.settings, self.accounts)
+        self._projector = BudgetProjector(self.accounts, self.settings)
 
     def calculate(self, entry: JournalEntry | Mapping) -> BudgetImpact:
         """
@@ -445,7 +445,7 @@ class BudgetImpactCalculator:
                 or saved.draft_reasons != changed.draft_reasons
             ):
                 changes.append(difference)
-        projection = _project_entry(candidate, self.accounts, self.settings, opening=candidate.id in openings)
+        projection = _project_entry(candidate, self._projector, opening=candidate.id in openings)
         summary = _impact_summary(contribution, False)
         if candidate_report.issues:
             summary = "Needs review"
@@ -721,9 +721,7 @@ def validate_budget_entry(
     """
     Validate account references while leaving retired posting labels inert.
     """
-    by_id = {account.id for account in accounts.accounts.values()}
-    if any(line.account_id not in by_id for line in entry.lines):
-        raise ValueError("A budget event refers to an unknown account")
+    _check_budget_accounts(entry, {account.id for account in accounts.accounts.values()})
 
 
 def validate_budget_labels(
@@ -736,8 +734,7 @@ def validate_budget_labels(
     """
     by_id = {account.id for account in accounts.accounts.values()}
     for entry in entries:
-        if any(line.account_id not in by_id for line in entry.lines):
-            raise ValueError("A budget event refers to an unknown account")
+        _check_budget_accounts(entry, by_id)
 
 
 def budget_catalogue(settings: BudgetSettings) -> tuple[dict, ...]:
@@ -813,6 +810,35 @@ def budget_revision(settings: BudgetSettings | None) -> str | None:
 
 
 # %% 3. Cash Budget Projection -------------------------------------------------------------------------------
+class BudgetProjector:
+    """
+    Resolve the accounts and budget categories once for a batch of events from one workspace snapshot.
+    """
+
+    def __init__(self, accounts: AccountRegistry, settings: BudgetSettings) -> None:
+        """
+        Check the configured roles and prepare read-only lookups shared by every event in the batch.
+        """
+        _validate_settings(settings, accounts)
+        self.settings = settings
+        self.by_id = MappingProxyType({account.id: account for account in accounts.accounts.values()})
+        self.cash_ids = frozenset(accounts.accounts[key].id for key in settings.cash_accounts)
+        self.investment_ids = frozenset(accounts.accounts[key].id for key in settings.investment_accounts)
+        self.capital = accounts.accounts.get(settings.capital_account)
+        self.unrealised = accounts.accounts.get(settings.unrealised_gains_account)
+        # Each mapped account belongs to one category of the matching income or expense type.
+        self.category_by_account = MappingProxyType({
+            account_key: key for key, category in settings.categories.items()
+            for account_key in category.accounts
+        })
+
+    def __call__(self, entry: JournalEntry, *, opening: bool = False) -> BudgetProjection:
+        """
+        Validate and classify one complete event using the saved account roles.
+        """
+        return _project_entry(JournalEntry.model_validate(entry), self, opening=opening)
+
+
 def project_budget_entry(
     entry: JournalEntry, accounts: AccountRegistry, settings: BudgetSettings, *, opening: bool = False,
 ) -> BudgetProjection:
@@ -823,8 +849,7 @@ def project_budget_entry(
     with no invented amounts; callers must display the resulting report as provisional.
     """
     entry = JournalEntry.model_validate(entry)
-    _validate_settings(settings, accounts)
-    return _project_entry(entry, accounts, settings, opening=opening)
+    return _project_entry(entry, BudgetProjector(accounts, settings), opening=opening)
 
 
 def build_budget_report(
@@ -838,7 +863,7 @@ def build_budget_report(
     Legacy posting labels and saved virtual allocations have no effect. Total savings is budget inflows
     less expenses; Savings is that total less Investments. The remainder is allowed to be negative.
     """
-    _validate_settings(settings, accounts)
+    projector = BudgetProjector(accounts, settings)
     openings = {UUID(str(identifier)) for identifier in opening_entry_ids}
     amounts = {key: 0 for key in settings.categories}
     additional = {}
@@ -846,7 +871,7 @@ def build_budget_report(
     for entry in entries:
         if not period.start_date <= entry.date <= period.cutoff:
             continue
-        projection = _project_entry(entry, accounts, settings, opening=entry.id in openings)
+        projection = _project_entry(entry, projector, opening=entry.id in openings)
         issues.extend(projection.issues)
         for row in projection.rows:
             amounts[row.key] = amounts.get(row.key, 0) + _cents(row.amount)
@@ -887,12 +912,12 @@ def budget_transaction_counts(
     """
     Count each projected cash event once per income or expense side, including signed refunds.
     """
-    _validate_settings(settings, accounts)
+    projector = BudgetProjector(accounts, settings)
     openings = {UUID(str(identifier)) for identifier in opening_entry_ids}
     identifiers = {"income": set(), "expenses": set()}
     for entry in entries:
         if period.start_date <= entry.date <= period.cutoff:
-            projection = _project_entry(entry, accounts, settings, opening=entry.id in openings)
+            projection = _project_entry(entry, projector, opening=entry.id in openings)
             if projection.income:
                 identifiers["income"].add(entry.id)
             if projection.expenses:
@@ -912,18 +937,27 @@ def savings_baseline(
 
 
 # %% 4. Helpers ----------------------------------------------------------------------------------------------
+def _check_budget_accounts(entry: JournalEntry, account_ids: Collection[UUID]) -> None:
+    """
+    Check every posting against the same account identities, including openings and non-cash events.
+    """
+    if any(line.account_id not in account_ids for line in entry.lines):
+        raise ValueError("A budget event refers to an unknown account")
+
+
 def _project_entry(
-    entry: JournalEntry, accounts: AccountRegistry, settings: BudgetSettings, *, opening: bool = False,
+    entry: JournalEntry, projector: BudgetProjector, *, opening: bool = False,
 ) -> BudgetProjection:
     """
     Apply cash-boundary rules once to the complete event, never to independent bank observations.
     """
-    validate_budget_entry(entry, accounts, settings)
+    settings = projector.settings
+    by_id = projector.by_id
+    _check_budget_accounts(entry, by_id)
     if opening:
         return BudgetProjection(entry_id=entry.id, reason="Opening position")
-    by_id = {account.id: account for account in accounts.accounts.values()}
-    cash_ids = {accounts.accounts[key].id for key in settings.cash_accounts}
-    investment_ids = {accounts.accounts[key].id for key in settings.investment_accounts}
+    cash_ids = projector.cash_ids
+    investment_ids = projector.investment_ids
     cash = [line for line in entry.lines if line.account_id in cash_ids]
     if not cash:
         return BudgetProjection(entry_id=entry.id, reason="Outside cash budget")
@@ -939,11 +973,11 @@ def _project_entry(
     kinds = {by_id[line.account_id].account_type for line in other}
     if kinds == {AccountType.INCOME}:
         return _projection(
-            entry, settings, _account_rows(other, accounts, settings, "income"), "Cash income",
+            entry, settings, _account_rows(other, projector, "income"), "Cash income",
         )
     if kinds == {AccountType.EXPENSE}:
         reason = "Expense refund" if movement > 0 else "Cash expense"
-        return _projection(entry, settings, _account_rows(other, accounts, settings, "expense"), reason)
+        return _projection(entry, settings, _account_rows(other, projector, "expense"), reason)
     liabilities = [line for line in other if by_id[line.account_id].account_type == AccountType.LIABILITY]
     if liabilities and kinds <= {AccountType.LIABILITY, AccountType.EXPENSE}:
         if movement > 0 and all(line.credit > 0 for line in liabilities):
@@ -971,7 +1005,7 @@ def _project_entry(
         return _projection(entry, settings, [(key, -movement, "expense", "")], "Liability payment")
     investments = [line for line in other if line.account_id in investment_ids]
     remaining = [line for line in other if line.account_id not in investment_ids]
-    unrealised = accounts.accounts.get(settings.unrealised_gains_account)
+    unrealised = projector.unrealised
     if investments and all(
         by_id[line.account_id].account_type in {AccountType.INCOME, AccountType.EXPENSE}
         or unrealised is not None and line.account_id == unrealised.id
@@ -994,13 +1028,13 @@ def _project_entry(
         ):
             invested = sum(_cents(line.debit) for line in investments)
             rows = [("investments", invested, "savings", "")]
-            rows.extend(_account_rows(remaining, accounts, settings, "expense"))
+            rows.extend(_account_rows(remaining, projector, "expense"))
             return _projection(entry, settings, rows, "Investment contribution")
         return _budget_issue(
             entry, "mixed_investment_event",
             "Separate cash-funded investment movements from other investment or income movements.",
         )
-    capital = accounts.accounts.get(settings.capital_account)
+    capital = projector.capital
     if (
         capital is not None and all(line.account_id == capital.id and line.debit > 0 for line in other)
         and all(line.credit > 0 for line in cash)
@@ -1020,19 +1054,14 @@ def _project_entry(
     )
 
 
-def _account_rows(lines, accounts: AccountRegistry, settings: BudgetSettings, kind: str) -> list[tuple]:
+def _account_rows(lines, projector: BudgetProjector, kind: str) -> list[tuple]:
     """
     Map exact ordinary counterpart amounts without assuming a missing budget target means exclusion.
     """
-    by_id = {account.id: account for account in accounts.accounts.values()}
-    mapped = {
-        account_key: key for key, category in settings.categories.items() if category.kind == kind
-        for account_key in category.accounts
-    }
     rows = []
     for line in lines:
-        account = by_id[line.account_id]
-        key = mapped.get(account.key, "unbudgeted:" + account.key)
+        account = projector.by_id[line.account_id]
+        key = projector.category_by_account.get(account.key, "unbudgeted:" + account.key)
         signed = _cents(line.credit) - _cents(line.debit)
         rows.append((key, signed if kind == "income" else -signed, kind, account.name))
     return rows

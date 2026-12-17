@@ -42,14 +42,19 @@ from aurum.finance.review import Guidance, GuidanceResult, ReviewAnswer, ReviewC
 # %% 1. Review Snapshots -------------------------------------------------------------------------------------
 def review_revision(
     connection: sqlite3.Connection, transaction_ids, accounts: AccountRegistry,
+    *, sources: dict | None = None, entries: list | None = None,
 ) -> str:
     """
     Fingerprint current source facts and complete affected events, including other sources on those events.
 
     Display names and request timestamps do not affect the revision. Accounting changes, source changes and
     line descriptions do, so an answer cannot silently correct accounting that changed after the editor opened.
+    Display callers can supply sources and complete linked events from one read transaction. Write checks
+    always read the live accounting inside their own transaction.
     """
-    snapshot = _snapshot(connection, transaction_ids, accounts, include_journal=False)
+    snapshot = _snapshot(
+        connection, transaction_ids, accounts, include_journal=False, sources=sources, entries=entries,
+    )
     return _digest(snapshot["context"])
 
 
@@ -88,12 +93,10 @@ def review_display_versions(
             answers[identifier] = (action_id, payload)
     result = {}
     for identifier in wanted:
-        snapshot = _snapshot(
-            connection, [identifier], accounts, include_journal=False,
-            sources=sources, entries=by_source.get(identifier, []),
-        )
         result[identifier] = {
-            "context_revision": _digest(snapshot["context"]),
+            "context_revision": review_revision(
+                connection, [identifier], accounts, sources=sources, entries=by_source.get(identifier, []),
+            ),
             "answer_token": _digest({
                 "answer": answers.get(identifier),
                 "cleared": baselines.get(identifier, {}).get("human_review_cleared", False),

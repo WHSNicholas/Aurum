@@ -15,6 +15,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal, localcontext, ROUND_HALF_UP
+from functools import partial
 from html import escape
 from pathlib import Path
 from uuid import uuid4
@@ -42,7 +43,8 @@ from aurum.gui.theme import monetary_html
 from aurum.gui.theme_picker import ThemeComboBox
 from aurum.gui.workspace import ChatGPTPage
 from aurum.workflows.configuration import (
-    CONFIGURATION_MODELS, configuration_schema, initialise_workspace, read_configuration, save_configuration,
+    CONFIGURATION_MODELS, configuration_schema, initialise_workspace, read_configuration,
+    read_configurations, save_configuration,
 )
 
 # %% 1. Setup Screen -----------------------------------------------------------------------------------------
@@ -275,22 +277,19 @@ class SetupPage(QWidget):
         self.bank_openings.changed.connect(self._update_labels)
         self.refresh()
 
-    def refresh(self, force: bool = False) -> None:
+    def refresh(self, force: bool = False) -> bool:
         """
-        Reload changed settings, retaining clean forms and unfinished edits when their files are unchanged.
+        Reload changed settings and report whether the workspace needs to theme new controls.
         """
         if self._dirty and not force:
-            return
+            return False
         version = self._configuration_version()
         if not force and version is not None and version == self._refresh_version:
-            return
+            return False
         self._dirty.clear()
         self._account_roles_dirty = False
         self._messages.clear()
-        choices = self._choices()
-        self._update_workspace_notice(choices)
-        for kind in self.configuration_kinds:
-            self._load(kind, choices)
+        self._load_forms(self.configuration_kinds)
         self._sync_account_budget()
         # Only reuse a complete set of forms read from the same on-disk configuration snapshot.
         originals = dict(zip(self.configuration_kinds, version[:-1])) if version is not None else {}
@@ -299,6 +298,7 @@ class SetupPage(QWidget):
             for kind in self.configuration_kinds
         ) else None
         self._update_labels()
+        return True
 
     def _configuration_version(self) -> tuple | None:
         """
@@ -638,7 +638,7 @@ class SetupPage(QWidget):
         if reports is not None and key is not None and not self._busy:
             reports.set_theme(key)
 
-    def _update_workspace_notice(self, choices: dict) -> None:
+    def _update_workspace_notice(self, choices: dict, read) -> None:
         """
         Recheck missing files and dependencies so external repairs are visible when settings are reloaded.
         """
@@ -655,7 +655,7 @@ class SetupPage(QWidget):
                            "Your existing settings will be kept.")
         if not missing_config:
             try:
-                reports = read_configuration(self.workspace, "reports").data
+                reports = read("reports").data
                 roles = {
                     "capital_account": "capital", "retained_earnings_account": "retained_earnings",
                     "unrealised_gains_account": "unrealised_capital_gains",
@@ -719,7 +719,22 @@ class SetupPage(QWidget):
         self.security_suggestions.setEnabled(not busy)
         self._update_labels()
 
-    def _load(self, kind: str, choices: dict) -> None:
+    def _load_forms(self, kinds) -> None:
+        """
+        Share the same saved documents between the pickers, workspace checks and replacement forms.
+        """
+        try:
+            documents = read_configurations(self.workspace)
+            read = documents.__getitem__
+        except (ValueError, OSError, TypeError, KeyError, AttributeError):
+            # Isolate a malformed section so the other forms remain available for repair.
+            read = partial(read_configuration, self.workspace)
+        choices = self._choices(read)
+        self._update_workspace_notice(choices, read)
+        for kind in kinds:
+            self._load(kind, choices, read)
+
+    def _load(self, kind: str, choices: dict, read) -> None:
         """
         Replace a form from disk, retaining its view state and clearing stale controls if loading fails.
         """
@@ -729,7 +744,7 @@ class SetupPage(QWidget):
         state = previous.view_state() if hasattr(previous, "view_state") else None
         position = self.pages[kind].verticalScrollBar().value()
         try:
-            document = read_configuration(self.workspace, kind)
+            document = read(kind)
             editor = {
                 "accounts": AccountsForm, "securities": SecuritiesForm,
                 "budget": BudgetForm, "reports": ReportForm,
@@ -743,7 +758,7 @@ class SetupPage(QWidget):
             elif kind == "accounts":
                 form.budget_changed.connect(self._edit_account_budget)
             form.changed.connect(lambda selected=kind: self._mark_dirty(selected))
-        except (ValueError, OSError, TypeError, KeyError) as error:
+        except (ValueError, OSError, TypeError, KeyError, AttributeError) as error:
             if kind == "budget" and self.budget_header is not None:
                 self.budget_header_layout.removeWidget(self.budget_header)
                 self.budget_header.hide()
@@ -796,7 +811,7 @@ class SetupPage(QWidget):
             self.pages[kind].verticalScrollBar().setValue(position)
             self._update_summary()
 
-    def _choices(self) -> dict:
+    def _choices(self, read) -> dict:
         """
         Build readable reference pickers from saved settings without generating UUIDs.
         """
@@ -808,7 +823,7 @@ class SetupPage(QWidget):
         choices["workspace"] = self.workspace
         choices["themes"] = {key: key.replace("_", " ").title() for key in DEFAULT_THEMES}
         try:
-            for item in read_configuration(self.workspace, "accounts").data:
+            for item in read("accounts").data:
                 if not isinstance(item, dict) or not item.get("key") or not item.get("name"):
                     continue
                 choices["accounts"][item["key"]] = item["name"]
@@ -820,7 +835,7 @@ class SetupPage(QWidget):
                     choices["non_bank_asset_accounts"][item["key"]] = item["name"]
                 if kind == "asset" and item.get("bank_details"):
                     choices["bank_accounts"][item["key"]] = item["name"]
-            budget = read_configuration(self.workspace, "budget").data
+            budget = read("budget").data
             choices["categories"] = {
                 key: category.get("name", key) for key, category in budget.get("categories", {}).items()
             }
@@ -828,7 +843,7 @@ class SetupPage(QWidget):
                 key: category.get("name", key) for key, category in budget.get("categories", {}).items()
                 if category.get("kind") == "savings"
             }
-            reports = read_configuration(self.workspace, "reports").data
+            reports = read("reports").data
             choices["fixed_equity_accounts"] = {
                 reports.get(field, default): label for field, default, label in (
                     ("capital_account", "capital", "Capital"),
@@ -956,11 +971,8 @@ class SetupPage(QWidget):
         self._dirty.discard(kind)
         self._messages.pop(kind, None)
         if self._dirty:
-            choices = self._choices()
-            self._update_workspace_notice(choices)
-            self._load(kind, choices)
-            if kind == "accounts" and "budget" not in self._dirty:
-                self._load("budget", choices)
+            reload_budget = kind == "accounts" and "budget" not in self._dirty
+            self._load_forms((kind, "budget") if reload_budget else (kind,))
             if retained_roles is not None and "budget" in self.forms:
                 self.forms["budget"].set_account_roles(retained_roles)
             self._sync_account_budget()

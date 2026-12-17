@@ -23,7 +23,7 @@ from pathlib import Path
 import re
 import sqlite3
 import tempfile
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 from uuid import UUID, uuid4
 
 # Aurum imports
@@ -46,6 +46,10 @@ from aurum.finance.reports import ReportSettings
 from aurum.finance.accounts import AccountRegistry, AccountType
 from aurum.finance.review import GuidanceResult, ReviewAnswer, ReviewCase
 
+if TYPE_CHECKING:
+    from aurum.workflows.journal import JournalRead
+
+
 # %% 1. Saved Reviews ----------------------------------------------------------------------------------------
 @dataclass
 class ReviewSession:
@@ -63,20 +67,33 @@ def prepare_reviews(
     connection: sqlite3.Connection, accounts: AccountRegistry, *,
     retry_errors: bool = False,
     budget: BudgetSettings | None = None,
+    snapshot: "JournalRead | None" = None,
 ) -> ReviewSession:
     """
     Build complete review cases from saved answers and their current accounting context.
+
+    Refresh supplies the full read transaction, including evidence outside the visible month. Processing
+    reads current accounting again when checking saved answers and assembling each case.
     """
     session = ReviewSession()
+    if snapshot is None:
+        baselines = load_review_baselines(connection)
+        answers = load_review_answers(connection)
+        transactions = load_transactions(connection)
+        by_id = {row.transaction_id: row for row in transactions}
+        entries = load_journal_entries(connection, accounts)
+        records = load_review_cases(connection)
+    else:
+        baselines = snapshot.baselines
+        answers = snapshot.answers
+        transactions = snapshot.transactions
+        by_id = snapshot.sources
+        entries = snapshot.entries
+        records = snapshot.review_cases
     session.cleared = {
-        identifier for identifier, baseline in load_review_baselines(connection).items()
+        identifier for identifier, baseline in baselines.items()
         if baseline.get("human_review_cleared", False)
     }
-    answers = load_review_answers(connection)
-    transactions = load_transactions(connection)
-    by_id = {row.transaction_id: row for row in transactions}
-    entries = load_journal_entries(connection, accounts)
-    records = load_review_cases(connection)
     latest = _latest_records(records)
     # Saved cases consume their exact answers, including questions and failures; retries must be explicit.
     consumed = {
@@ -91,23 +108,29 @@ def prepare_reviews(
     active_answers = {
         identifier: answer for identifier, answer in answers.items() if identifier not in session.cleared
     }
-    groups = _source_groups(transactions, entries, active_answers, accounts)
+    groups = _source_groups(transactions, entries, active_answers, accounts) if fresh else []
+    # Each source belongs to one event. Keep the journal order when several events share a case.
+    positions = {
+        line.transaction_id: index for index, entry in enumerate(entries)
+        for line in entry.lines if line.transaction_id is not None
+    } if groups else {}
     for group in groups:
-        group_answers = [
-            answer for identifier, answer in active_answers.items()
-            if identifier in group and (
-                identifier in fresh or (
-                    identifier in latest
-                    and latest[identifier]["status"] in {"needs_review", "failed", "requesting"}
-                    and answer in latest[identifier]["case"].answers
-                )
-            )
-        ]
         if not group & fresh:
             continue
+        group_answers = [
+            active_answers[identifier] for identifier in group & active_answers.keys()
+            if identifier in fresh or (
+                identifier in latest
+                and latest[identifier]["status"] in {"needs_review", "failed", "requesting"}
+                and active_answers[identifier] in latest[identifier]["case"].answers
+            )
+        ]
+        indices = {positions[identifier] for identifier in group if identifier in positions}
+        linked = [entries[index] for index in sorted(indices)]
+        context = {"sources": by_id, "entries": linked} if snapshot is not None else {}
         stale = [
             answer for answer in group_answers
-            if answer.revision != review_revision(connection, [answer.transaction_id], accounts)
+            if answer.revision != review_revision(connection, [answer.transaction_id], accounts, **context)
         ]
         if stale:
             for identifier in group:
@@ -119,9 +142,9 @@ def prepare_reviews(
             continue
         case = ReviewCase(
             budget_revision=budget_revision(budget),
-            revision=review_revision(connection, group, accounts),
+            revision=review_revision(connection, group, accounts, **context),
             transactions=tuple(by_id[identifier] for identifier in sorted(group, key=str)),
-            entries=tuple(entry for entry in entries if _entry_sources(entry) & group),
+            entries=tuple(linked),
             answers=tuple(sorted(group_answers, key=lambda item: str(item.transaction_id))),
         )
         session.cases.append(case)

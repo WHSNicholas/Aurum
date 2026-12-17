@@ -20,10 +20,10 @@ For development, run `aurum/scripts/app.py` in PyCharm, or use the one startup c
 
 Opening Aurum reads the saved workspace, then syncs any bank connection you have enabled for automatic
 syncing. Processing, editing and generating reports still require an explicit action.
-The sidebar footer shows your name and a refresh control. Refresh reloads saved facts and settings;
-the same sidebar icon spins throughout refresh, sync and other background jobs. During processing,
-the stop-square icon requests a stop
-after the current safe step.
+The sidebar footer shows your name and a refresh control. Refresh reloads saved facts and settings.
+Overview keeps the previous figures visible while the same month refreshes. Changing months clears
+those figures until the new month loads. The sidebar icon spins during refresh, sync and other background jobs.
+During processing, the stop-square icon requests a stop after the current safe step.
 Routine bank-sync results are available through the information icon's activity log. Errors remain visible.
 Hover over a transparent button or selector outside tables to highlight its clickable area.
 Inside tables, selection and keyboard focus identify the active row or control.

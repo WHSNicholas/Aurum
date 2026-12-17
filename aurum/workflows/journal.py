@@ -37,7 +37,7 @@ from aurum.database.journal import (
 from aurum.database.transactions import load_transactions
 from aurum.database.memory import load_explicit_memory
 from aurum.database.manual import (
-    load_manual_entries, manual_claims, manual_display_revisions, manual_owner_ids, manual_response_token,
+    load_manual_entries, manual_claims, manual_display_revisions, manual_response_token,
 )
 from aurum.finance.accounts import Account, AccountRegistry, AccountType
 from aurum.finance.budget import BudgetSettings, project_budget_entry
@@ -221,9 +221,47 @@ def learn_from_reviews(
 
 
 # %% 2. Desktop Inputs ---------------------------------------------------------------------------------------
+class JournalRead:
+    """
+    Share validated facts and source indexes within one desktop read transaction.
+
+    Each refresh creates its own read. Saves and processing still check the current ledger independently.
+    """
+
+    def __init__(
+        self, connection: sqlite3.Connection, accounts: AccountRegistry, securities: SecurityRegistry | None,
+    ) -> None:
+        """
+        Read each collection once, keeping complete events available across reporting boundaries.
+        """
+        self.transactions = load_transactions(connection)
+        self.entries = load_journal_entries(connection, accounts, securities=securities)
+        self.sources = {row.transaction_id: row for row in self.transactions}
+        self.by_entry = {entry.id: entry for entry in self.entries}
+        self.by_source = {
+            line.transaction_id: entry for entry in self.entries for line in entry.lines
+            if line.transaction_id is not None
+        }
+        self.manuals = load_manual_entries(connection)
+        self.claims = manual_claims(connection, records=self.manuals)
+        self.owners = {}
+        for record in self.manuals:
+            entry = self.by_entry.get(record["journal_entry_id"])
+            if entry is not None:
+                for line in entry.lines:
+                    if line.transaction_id is not None:
+                        self.owners[line.transaction_id] = record["manual_id"]
+        self.decisions = load_decisions(connection)
+        self.answers = load_review_answers(connection)
+        self.baselines = load_review_baselines(connection)
+        self.review_cases = load_review_cases(connection)
+        self.feed = feed_snapshot(connection)
+
+
 def journal_snapshot(
     connection: sqlite3.Connection, accounts: AccountRegistry, period: ReportPeriod | None = None,
     *, securities: SecurityRegistry | None = None, budget: BudgetSettings | None = None,
+    snapshot: JournalRead | None = None,
 ) -> dict:
     """
     Read current source, review, manual and posting details for a desktop screen without changing storage.
@@ -232,21 +270,17 @@ def journal_snapshot(
     can reject concurrent changes. Related events may include sources outside the selected reporting month.
     Manual rows expose their latest instruction or direct-entry mode and retain virtual-savings ownership.
     """
-    transactions = load_transactions(connection)
-    entries = load_journal_entries(connection, accounts)
-    source_ids, manual_ids = _processing_scope(connection, accounts, period)
-    selected = {row.transaction_id for row in transactions} if source_ids is None else source_ids
+    if snapshot is None:
+        snapshot = JournalRead(connection, accounts, securities)
+    transactions, entries = snapshot.transactions, snapshot.entries
+    source_ids, manual_ids = _processing_scope(connection, accounts, period, snapshot=snapshot)
+    selected = set(snapshot.sources) if source_ids is None else source_ids
     by_account = {item.id: item for item in accounts.accounts.values()}
-    by_source = {
-        line.transaction_id: entry for entry in entries for line in entry.lines
-        if line.transaction_id is not None
-    }
-    decisions = load_decisions(connection)
-    answers = load_review_answers(connection)
-    baselines = load_review_baselines(connection)
-    records = load_review_cases(connection)
+    by_source = snapshot.by_source
+    decisions, answers = snapshot.decisions, snapshot.answers
+    baselines, records = snapshot.baselines, snapshot.review_cases
     latest = {row.transaction_id: record for record in records for row in record["case"].transactions}
-    review_session = prepare_reviews(connection, accounts, budget=budget)
+    review_session = prepare_reviews(connection, accounts, budget=budget, snapshot=snapshot)
 
     @cache
     def display_month_scope(year: int, month: int) -> set[UUID]:
@@ -255,18 +289,18 @@ def journal_snapshot(
         """
         closing_day = working_month_end(year, month)
         selected_period = resolve_period((), f"{year:04d}-{month:02d}", today=closing_day)
-        return _processing_scope(connection, accounts, selected_period)[1]
+        return _processing_scope(connection, accounts, selected_period, snapshot=snapshot)[1]
 
     manual_session = prepare_manuals(
         connection, accounts, securities=securities, budget=budget,
-        manual_ids=manual_ids, persist_questions=False,
+        manual_ids=manual_ids, snapshot=snapshot,
         display_month_scope=display_month_scope if period is None else None,
     )
     ready = {row.transaction_id for case in review_session.cases for row in case.transactions}
-    owners = manual_owner_ids(connection)
+    owners = snapshot.owners
     review_versions = review_display_versions(
-        connection, accounts, (row.transaction_id for row in transactions if row.transaction_id in selected),
-        sources={row.transaction_id: row for row in transactions}, entries=entries, baselines=baselines,
+        connection, accounts, selected & snapshot.sources.keys(),
+        sources=snapshot.sources, entries=entries, baselines=baselines,
     )
     review_rows, source_rows = [], []
     for transaction in transactions:
@@ -324,8 +358,8 @@ def journal_snapshot(
             "credit_accounts": "; ".join(row["account"] for row in postings if row["credit"] != "0.00"),
         })
     manuals = []
-    entry_by_id = {entry.id: entry for entry in entries}
-    all_manuals = load_manual_entries(connection)
+    entry_by_id = snapshot.by_entry
+    all_manuals = snapshot.manuals
     manual_records = [
         record for record in all_manuals if manual_ids is None or record["manual_id"] in manual_ids
     ]
@@ -370,7 +404,7 @@ def journal_snapshot(
         if period is None or period.start_date <= entry.date <= period.end_date
         or any(line.transaction_id in selected for line in entry.lines if line.transaction_id is not None)
     ]
-    counts = _summary(connection, transaction_ids=source_ids, manual_ids=manual_ids)
+    counts = _summary(connection, transaction_ids=source_ids, manual_ids=manual_ids, snapshot=snapshot)
     counts["saved_answers"] = sum(row["review_status"] == "pending" for row in review_rows)
     counts["human_review_stale"] = sum(row["review_status"] == "stale" for row in review_rows)
     counts["manual_local_questions"] = len(manual_session.messages)
@@ -390,14 +424,15 @@ def journal_snapshot(
 
 def _processing_scope(
     connection: sqlite3.Connection, accounts: AccountRegistry, period: ReportPeriod | None,
+    *, snapshot: JournalRead | None = None,
 ) -> tuple[set[UUID] | None, set[UUID] | None]:
     """
     Select period sources and complete linked events while keeping global evidence available to matching.
     """
     if period is None:
         return None, None
-    transactions = load_transactions(connection)
-    entries = load_journal_entries(connection, accounts)
+    transactions = snapshot.transactions if snapshot else load_transactions(connection)
+    entries = snapshot.entries if snapshot else load_journal_entries(connection, accounts)
     in_month = lambda day: period.start_date <= day <= period.end_date
     sources = {row.transaction_id for row in transactions if in_month(row.date)}
     event_ids = {entry.id for entry in entries if in_month(entry.date)}
@@ -405,17 +440,18 @@ def _processing_scope(
         if entry.id in event_ids:
             sources.update(line.transaction_id for line in entry.lines if line.transaction_id is not None)
     # Matching must see all pending rows before the scope grows; an outside-month duplicate still blocks it.
-    posted = posted_transaction_ids(connection)
+    posted = snapshot.by_source if snapshot else posted_transaction_ids(connection)
     pairs, _ = _match_transfers(
         [row for row in transactions if row.transaction_id not in posted],
         {account.id: account for account in accounts.accounts.values()},
-        evidence=feed_snapshot(connection)["provenance"],
+        evidence=(snapshot.feed if snapshot else feed_snapshot(connection))["provenance"],
     )
     for outgoing, incoming in pairs:
         if {outgoing.transaction_id, incoming.transaction_id} & sources:
             sources.update((outgoing.transaction_id, incoming.transaction_id))
     manual_ids = set()
-    for record in load_manual_entries(connection):
+    manuals = snapshot.manuals if snapshot else load_manual_entries(connection)
+    for record in manuals:
         submission = record["submission"]
         if (
             in_month(submission.date) or record["journal_entry_id"] in event_ids
@@ -759,33 +795,40 @@ def _classification_entry(
 def _summary(
     connection: sqlite3.Connection, counts: dict[str, int] | None = None, *,
     transaction_ids: set[UUID] | None = None, manual_ids: set[UUID] | None = None,
+    snapshot: JournalRead | None = None,
 ) -> dict[str, int]:
     """
     Count posted sources and remaining accounting work.
     """
     result = dict(counts or {})
-    posted = posted_transaction_ids(connection)
-    all_ids = {row.transaction_id for row in load_transactions(connection)}
+    posted = set(snapshot.by_source) if snapshot else posted_transaction_ids(connection)
+    all_ids = set(snapshot.sources) if snapshot else {
+        row.transaction_id for row in load_transactions(connection)
+    }
     if transaction_ids is not None:
         all_ids &= transaction_ids
         posted &= transaction_ids
-    decisions = load_decisions(connection)
+    decisions = snapshot.decisions if snapshot else load_decisions(connection)
     pending = all_ids - posted
     reviews = {identifier for identifier in pending if identifier in decisions
                and decisions[identifier].status == "needs_review"}
     errors = {identifier for identifier in pending if identifier in decisions
               and decisions[identifier].status in {"failed", "requesting"}}
+    manuals = snapshot.manuals if snapshot else load_manual_entries(connection)
     manual_records = [
-        row for row in load_manual_entries(connection)
+        row for row in manuals
         if not row.get("is_savings") and (manual_ids is None or row["manual_id"] in manual_ids)
     ]
-    manual_sources = set(manual_claims(connection)) & pending
+    claims = snapshot.claims if snapshot else manual_claims(connection, records=manuals)
+    manual_sources = set(claims) & pending
+    records = snapshot.review_cases if snapshot else load_review_cases(connection)
+    baselines = snapshot.baselines if snapshot else load_review_baselines(connection)
     latest_reviews = {
-        row.transaction_id: record for record in load_review_cases(connection)
+        row.transaction_id: record for record in records
         for row in record["case"].transactions
     }
     cleared = {
-        identifier for identifier, item in load_review_baselines(connection).items()
+        identifier for identifier, item in baselines.items()
         if item.get("human_review_cleared", False)
     }
     human_questions = {identifier for identifier, record in latest_reviews.items()
@@ -801,7 +844,7 @@ def _summary(
         human_review_questions=len(human_questions), human_review_errors=len(human_errors),
         human_review_stale=sum(
             item.get("review_status") == "stale"
-            for identifier, item in load_review_baselines(connection).items()
+            for identifier, item in baselines.items()
             if identifier in all_ids and identifier not in cleared
         ),
         manual_pending=sum(row["status"] not in {"applied", "withdrawn"} for row in manual_records),

@@ -94,6 +94,10 @@ Balance sheet, income, budget and investment PDFs and the Overview snapshot use 
   supplies the macOS launcher's bundle icon. Keep the original master and generation prompt alongside them.
   Open the existing workspace read-only, then sync previously enabled bank feeds in a background job.
   Ordinary refresh stays read-only; first connection, saves, PDF imports and processing require UI actions.
+  Use a single validated journal read for the working month and any visible All history during refresh.
+  Preserve separate date scopes, conflicts and revision tokens. Always recheck live facts when saving or
+  processing. Populate hidden activity tables when opened. Keep the previous Overview values visible while
+  refreshing the same month and clear them on a month change or failed refresh.
   Main page titles and the Aurum wordmark use the PDF title's Cormorant font, semibold with small caps.
   Keep larger initial capitals and smaller capitals for lowercase letters. Omit descriptive page subtitles;
   place compact primary actions directly beneath the left-aligned titles, with 16px of header spacing

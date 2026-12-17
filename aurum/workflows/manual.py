@@ -20,6 +20,7 @@ from hashlib import sha256
 import json
 import re
 import sqlite3
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from pydantic import ValidationError
@@ -49,6 +50,10 @@ from aurum.finance.transaction import Transaction
 from aurum.finance.securities import SecurityRegistry
 from aurum.workflows.review import ReviewSession
 
+if TYPE_CHECKING:
+    from aurum.workflows.journal import JournalRead
+
+
 # %% 1. Saved Manual Instructions ----------------------------------------------------------------------------
 @dataclass
 class ManualSession:
@@ -67,6 +72,7 @@ def prepare_manuals(
     retry_errors: bool = False, skill_version: str | None = None,
     securities: SecurityRegistry | None = None, budget: BudgetSettings | None = None,
     manual_ids: set[UUID] | None = None, persist_questions: bool = True,
+    snapshot: "JournalRead | None" = None,
     display_month_scope: Callable[[int, int], set[UUID]] | None = None,
 ) -> ManualSession:
     """
@@ -74,65 +80,87 @@ def prepare_manuals(
 
     Other instructions' claims still protect their evidence. Only selected instructions may acquire new
     questions or requests, and complete existing events remain available as context for corrections.
-    A full-history read can supply each instruction's processing scope to retain cross-month warnings.
+    A display snapshot returns blockers and questions without building processing cases. A full-history
+    read can supply each instruction's processing scope to retain cross-month warnings.
     """
     session = ManualSession()
-    transactions = load_transactions(connection)
-    entries = load_journal_entries(connection, accounts)
+    transactions = snapshot.transactions if snapshot else load_transactions(connection)
+    entries = snapshot.entries if snapshot else load_journal_entries(connection, accounts)
+    if snapshot is None:
+        records = load_manual_entries(connection)
+        by_id = {row.transaction_id: row for row in transactions}
+        by_entry = {entry.id: entry for entry in entries}
+        by_source = {
+            line.transaction_id: entry for entry in entries for line in entry.lines
+            if line.transaction_id is not None
+        }
+    else:
+        by_id, by_entry, by_source = snapshot.sources, snapshot.by_entry, snapshot.by_source
+        # Completed entries retain their ownership and revision in the journal view. Only unresolved
+        # instructions can block bank activity or produce a new local question.
+        records = [
+            row for row in snapshot.manuals if row["status"] not in {"applied", "superseded", "withdrawn"}
+        ]
+        if not records:
+            return session
     skill_version = skill_version or load_manual_skill().version
     catalogue_revision = _catalogue_revision(accounts, securities, budget)
+    budget_version = budget_revision(budget)
     outside_claims = set()
     claimants = {}
-    for record in load_manual_entries(connection):
+    pending = []
+    for record in records:
         identifier = record["manual_id"]
         if record["status"] == "withdrawn" or record.get("is_savings"):
             continue
         selected = manual_ids is None or identifier in manual_ids
+        unresolved = record["status"] in {"pending", "requesting", "needs_review", "failed", "unsupported"}
         try:
-            case = _build_case(
-                connection, record, transactions, entries, accounts,
-                catalogue_revision=catalogue_revision, budget=budget,
-            )
-            if record["status"] in {"pending", "requesting", "needs_review", "failed", "unsupported"}:
-                for item in case.transactions:
-                    session.blocking_manuals.setdefault(item.transaction_id, identifier)
+            sources, linked = _manual_links(record, by_id, by_entry, by_source)
+            # Only Process needs monthly AI evidence, memory and an independently verified case revision.
+            case = None
+            if snapshot is None:
+                case = _build_case(
+                    connection, record, transactions, entries, accounts, by_id, sources, linked,
+                    catalogue_revision=catalogue_revision, budget=budget,
+                )
+            if unresolved:
+                for source in sources:
+                    session.blocking_manuals.setdefault(source, identifier)
                     if display_month_scope is not None:
-                        claimants.setdefault(item.transaction_id, set()).add(identifier)
+                        claimants.setdefault(source, set()).add(identifier)
             if not selected:
-                if record["status"] in {"pending", "requesting", "needs_review", "failed", "unsupported"}:
-                    outside_claims.update(item.transaction_id for item in case.transactions)
+                if unresolved:
+                    outside_claims.update(sources)
                 continue
             if manual_needs_processing(
                 record, skill_version=skill_version, retry_errors=retry_errors,
-                catalogue_revision=catalogue_revision, budget_version=budget_revision(budget),
+                catalogue_revision=catalogue_revision, budget_version=budget_version,
             ):
-                session.cases.append(case)
-            if record["status"] in {"pending", "requesting", "needs_review", "failed", "unsupported"}:
-                session.blocked.update(item.transaction_id for item in case.transactions)
+                pending.append((record["submission"], sources, case))
+            if unresolved:
+                session.blocked.update(sources)
         except ValueError as error:
             if selected:
                 session.messages[identifier] = str(error)
             if record["case"] is not None:
                 session.blocked.update(item.transaction_id for item in record["case"].transactions)
-    session.blocked.update(manual_claims(connection))
+    session.blocked.update(snapshot.claims if snapshot else manual_claims(connection))
     session.blocked.update(outside_claims)
-    retained = []
-    for case in session.cases:
-        sources = {row.transaction_id for row in case.transactions}
+    for submission, sources, case in pending:
         conflict = bool(outside_claims & sources)
         if display_month_scope is not None:
             others = {owner for source in sources for owner in claimants.get(source, ())}
-            others.discard(case.submission.id)
+            others.discard(submission.id)
             if others:
-                conflict = not others <= display_month_scope(*reporting_month(case.submission.date))
+                conflict = not others <= display_month_scope(*reporting_month(submission.date))
         if conflict:
-            session.messages[case.submission.id] = (
+            session.messages[submission.id] = (
                 "Another month's pending manual instruction could use this bank evidence. "
                 "Resolve it or select exact source transactions before processing."
             )
-        else:
-            retained.append(case)
-    session.cases = retained
+        elif case is not None:
+            session.cases.append(case)
     return session
 
 
@@ -393,44 +421,41 @@ def _price_investment(
         )
 
 
-def _build_case(
-    connection, record: dict, transactions: list[Transaction], entries: list[JournalEntry],
-    accounts: AccountRegistry, *, catalogue_revision: str | None = None,
-    budget: BudgetSettings | None = None,
-) -> ManualCase:
+def _manual_links(
+    record: dict, by_id: dict[UUID, Transaction], by_entry: dict[UUID, JournalEntry],
+    by_source: dict[UUID, JournalEntry],
+) -> tuple[set[UUID], tuple[JournalEntry, ...]]:
     """
-    Find nearby statement evidence and expand existing events to their complete source groups.
+    Resolve explicit sources and the complete event behind each one for both display and processing.
     """
     submission = record["submission"]
-    by_id = {row.transaction_id: row for row in transactions}
     required = set(submission.source_transactions)
-    previous_id = record.get("journal_entry_id")
-    previous = next((entry for entry in entries if str(entry.id) == str(previous_id)), None)
-    if previous is not None:
-        required.update(line.transaction_id for line in previous.lines if line.transaction_id is not None)
+    previous = by_entry.get(record.get("journal_entry_id"))
     text = submission.instruction + " " + submission.human_response
     for token in re.findall(r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b", text):
         if UUID(token) in by_id:
             required.add(UUID(token))
+    # A transaction belongs to at most one posted event, so one lookup closes each source group.
+    linked = {by_source[key].id: by_source[key] for key in required if key in by_source}
+    if previous is not None:
+        linked[previous.id] = previous
+    for entry in linked.values():
+        required.update(line.transaction_id for line in entry.lines if line.transaction_id is not None)
     if not required <= by_id.keys():
         raise ValueError("A source_transactions ID is not in the imported transactions.")
-    candidates = set(required)
-    selected_entries = []
-    changed = True
-    while changed:
-        changed = False
-        for entry in entries:
-            sources = {line.transaction_id for line in entry.lines if line.transaction_id is not None}
-            if entry == previous or candidates & sources:
-                if entry not in selected_entries:
-                    selected_entries.append(entry)
-                if not sources <= candidates:
-                    candidates.update(sources)
-                    changed = True
-                if required & sources:
-                    required.update(sources)
+    return required, tuple(linked[key] for key in sorted(linked, key=str))
+
+
+def _build_case(
+    connection, record: dict, transactions: list[Transaction], entries: list[JournalEntry],
+    accounts: AccountRegistry, by_id: dict, candidates: set[UUID], selected_entries: tuple, *,
+    catalogue_revision: str | None = None, budget: BudgetSettings | None = None,
+) -> ManualCase:
+    """
+    Supply processing with nearby statement evidence and the instruction's complete source groups.
+    """
+    submission = record["submission"]
     selected = tuple(by_id[identifier] for identifier in sorted(candidates, key=str))
-    selected_entries = tuple(sorted(selected_entries, key=lambda entry: str(entry.id)))
     # Monthly evidence is shared read-only context, never an exclusive claim on every bank row.
     owners = manual_owner_ids(connection)
     claims = manual_claims(connection)
@@ -460,7 +485,7 @@ def _build_case(
     return ManualCase(
         submission=submission,
         revision=manual_case_revision(connection, submission, selected, selected_entries, accounts),
-        transactions=selected, required_sources=tuple(sorted(required, key=str)), entries=selected_entries,
+        transactions=selected, required_sources=tuple(sorted(candidates, key=str)), entries=selected_entries,
         question=record.get("question"), catalogue_revision=catalogue_revision,
         budget_revision=budget_revision(budget), memory_revision=memory_revision(connection),
         evidence_transactions=evidence, evidence_entries=evidence_entries, evidence_revision=evidence_version,

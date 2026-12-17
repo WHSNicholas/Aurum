@@ -283,12 +283,14 @@ def manual_owner_ids(connection: sqlite3.Connection) -> dict[UUID, UUID]:
     return owners
 
 
-def manual_claims(connection: sqlite3.Connection) -> dict[UUID, UUID]:
+def manual_claims(connection: sqlite3.Connection, *, records: list[dict] | None = None) -> dict[UUID, UUID]:
     """
     Protect unresolved candidate evidence; completed manual ownership is checked separately.
     """
+    if records is None:
+        records = load_manual_entries(connection)
     claims = {}
-    for record in load_manual_entries(connection):
+    for record in records:
         if record["status"] not in {"pending", "requesting", "needs_review", "failed", "unsupported"}:
             continue
         sources = set(record["submission"].source_transactions)

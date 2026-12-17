@@ -60,26 +60,36 @@ class ConfigurationDocument:
 
 def read_configuration(workspace: Path, kind: str) -> ConfigurationDocument:
     """
-    Read editable settings without generating identities or touching the database.
+    Read one editable section and the original file versions needed for a guarded save.
     """
-    if kind not in CONFIGURATION_MODELS:
-        raise ValueError(f"Unknown configuration: {kind}")
+    return read_configurations(workspace, (kind,))[kind]
+
+
+def read_configurations(
+    workspace: Path, kinds: tuple[str, ...] = tuple(CONFIGURATION_MODELS),
+) -> dict[str, ConfigurationDocument]:
+    """
+    Build related Setup forms from one set of file bytes, parsing each required file once.
+    """
+    for kind in kinds:
+        if kind not in CONFIGURATION_MODELS:
+            raise ValueError(f"Unknown configuration: {kind}")
     workspace = Path(workspace).resolve()
     originals = _read_originals(workspace)
-    content = originals[kind]
-    try:
-        data = _yaml().load(content.decode("utf-8")) if content is not None else _default(kind)
-    except (YAMLError, UnicodeError) as error:
-        raise ValueError(f"Cannot read {kind} configuration: {error}") from None
-    expected = list if kind in {"accounts", "securities"} else dict
-    if not isinstance(data, expected):
-        raise ValueError(f"{kind.title()} configuration must contain a {expected.__name__}.")
-    if kind == "budget":
-        definitions = _definitions(originals)
-        definitions["budget"] = data
-        accounts = AccountRegistry([Account.model_validate(item) for item in definitions["accounts"]])
-        data = _normalised_budget(definitions, accounts, workspace)
-    return ConfigurationDocument(workspace, kind, data, originals)
+    # Budget also needs account definitions and reporting roles when reading legacy settings.
+    required = originals if "budget" in kinds else {kind: originals[kind] for kind in kinds}
+    definitions = _definitions(required)
+    result = {}
+    for kind in kinds:
+        data = definitions[kind]
+        expected = list if kind in {"accounts", "securities"} else dict
+        if not isinstance(data, expected):
+            raise ValueError(f"{kind.title()} configuration must contain a {expected.__name__}.")
+        if kind == "budget":
+            accounts = AccountRegistry([Account.model_validate(item) for item in definitions["accounts"]])
+            data = _normalised_budget(definitions, accounts, workspace)
+        result[kind] = ConfigurationDocument(workspace, kind, data, originals)
+    return result
 
 
 def configuration_schema(kind: str) -> dict:
@@ -136,7 +146,7 @@ def save_configurations(
             expected[kind] = content
             written.append(kind)
         _check_originals(workspace, expected)
-        result = {kind: read_configuration(workspace, kind) for kind in changes}
+        result = read_configurations(workspace, tuple(changes))
         if any(document.originals != expected for document in result.values()):
             raise ValueError("Configuration changed while saving. Reload it and try again.")
         _check_originals(workspace, expected)
@@ -343,7 +353,7 @@ def _normalised_budget(definitions: dict, accounts: AccountRegistry, workspace: 
     """
     reports = definitions.get("reports") or {}
     investments = set((reports.get("account_investments") or {}).keys())
-    if workspace is not None:
+    if workspace is not None and "investment_accounts" not in (definitions.get("budget") or {}):
         database = workspace / "data" / "aurum.sqlite3"
         if database.exists():
             with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:

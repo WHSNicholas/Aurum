@@ -69,6 +69,7 @@ class MainWindow(QMainWindow):
         self.job = None
         self.snapshot = {}
         self._all_activity = False
+        self._refreshing_history = False
         self._activity_history = None
         self._activity_link = None
         self._active_action = ""
@@ -310,7 +311,11 @@ class MainWindow(QMainWindow):
         self._analysis_pending = False
         self._analysis_has_securities = False
         self._analysis_price_start = None
-        self._start("refresh", lambda progress, cancelled: self.service.snapshot(month))
+        include_history = self._all_activity and isinstance(self.stack.currentWidget(), ActivityPage)
+        self._refreshing_history = include_history
+        self._start("refresh", lambda progress, cancelled: self.service.snapshot(
+            month, include_activity=include_history, cancelled=cancelled,
+        ))
 
     def _load_analysis_if_needed(self) -> None:
         """
@@ -763,7 +768,9 @@ class MainWindow(QMainWindow):
         """
         if self.job is not None:
             return
-        if action == "refresh":
+        if action == "refresh" and (
+            not self.snapshot.get("ready") or self.snapshot.get("month") != self.month
+        ):
             self.pages["Overview"].show_loading()
         self._active_action = action
         self._failed = False
@@ -791,11 +798,12 @@ class MainWindow(QMainWindow):
             "update_analysis_prices": "Updating closing prices",
         }.get(self._active_action, "Workspace operation in progress")
         self.refresh_button.set_loading(busy or keep_activity, activity=activity)
-        self.stop_button.setVisible(busy and self._active_action != "refresh")
+        reading_history = self._active_action == "load_activity_history" or self._refreshing_history
+        self.stop_button.setVisible(busy and (self._active_action != "refresh" or reading_history))
         self.stop_button.setEnabled(busy)
         self._update_month_controls(busy)
         self.activity_scope.setEnabled(
-            bool(self.snapshot.get("ready")) and (not busy or self._active_action == "load_activity_history")
+            bool(self.snapshot.get("ready")) and (not busy or reading_history)
         )
         self.refresh_button.setEnabled(not busy)
         self.owner_label.setEnabled(not busy)
@@ -878,6 +886,7 @@ class MainWindow(QMainWindow):
         Apply worker results and keep one activity indicator through deferred follow-up work.
         """
         action, result = self._active_action, self._result
+        self._refreshing_history = False
         next_step = None
         resume_controls = False
         self.job = None
@@ -889,27 +898,41 @@ class MainWindow(QMainWindow):
             if action == "refresh":
                 self.snapshot = result
                 self._activity_history = None
-                self._analysis_pending = bool(result.get("ready") and not result.get("error"))
-                theme = result.get("gui_theme") if result.get("ready") and not result.get("error") else None
-                if theme and theme != self.property("aurumGuiTheme"):
+                ready = bool(result.get("ready") and not result.get("error"))
+                self._analysis_pending = ready
+                history_error = result.pop("activity_error", "")
+                if "activity" in result:
+                    activity = result.pop("activity")
+                    if activity is not None and ready:
+                        self._activity_history = {**result, **activity, "activity_all": True}
+                    elif activity is None and self._all_activity:
+                        self._all_activity = False
+                        self._activity_link = None
+                theme = result.get("gui_theme") if ready else None
+                theme_changed = theme and theme != self.property("aurumGuiTheme")
+                if theme_changed:
                     apply_gui_theme(self, theme)
                 owner = str(result.get("owner_name") or "").strip()
                 self.owner_label.set_saved_name(owner)
-                for name, page in self.pages.items():
-                    if name == "Setup":
-                        page.set_reporting_month(self.month)
-                        page.refresh()
-                    elif not (isinstance(page, ActivityPage) and self._all_activity and result.get("ready")):
-                        page.refresh(result)
-                self.pages["Setup"].bank_connection.set_snapshot(result)
-                self.pages["Setup"].set_bank_openings(result.get("bank_openings", {}))
-                if theme:
-                    # Setup can rebuild controls during refresh; tint those after they exist as well.
+                setup = self.pages["Setup"]
+                setup.set_reporting_month(self.month)
+                rebuilt = setup.refresh()
+                for page in self.pages.values():
+                    # The current activity page takes its new view in _resume_page. Hidden tables
+                    # catch up on navigation, retaining their selections and local drafts.
+                    if page is setup or (isinstance(page, ActivityPage) and ready):
+                        continue
+                    page.refresh(result)
+                setup.bank_connection.set_snapshot(result)
+                setup.set_bank_openings(result.get("bank_openings", {}))
+                if theme and rebuilt:
                     apply_gui_theme(self, theme)
+                if theme_changed:
                     self._refresh_theme_controls()
-                self._status_error = bool(result.get("error"))
+                error = result.get("error") or history_error
+                self._status_error = bool(error)
                 if self._status_error:
-                    self._progress(result["error"])
+                    self._progress(error)
                 else:
                     self.status.setText(
                         self._last_message if self._last_message != "Workspace ready." else "",
