@@ -12,18 +12,20 @@ validated before atomic saves; source conflicts remain explicit human decisions 
 # %% 0. Preamble ---------------------------------------------------------------------------------------------
 # Imports
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import date
 import hashlib
 import json
 import sqlite3
+from threading import Event
 from uuid import UUID
 
 # Aurum imports
 from aurum.banking.redbark import RedbarkCancelled, RedbarkClient, redbark_history_start
 from aurum.database.bank_feeds import (
-    apply_feed_records, classify_feed_records, create_feed_tables, disconnect_feed, feed_snapshot,
-    resolve_feed_conflict,
-    save_feed_settings, source_revision, transaction_from_feed,
+    apply_feed_records, classify_feed_records, create_feed_tables, disconnect_feed, feed_revision,
+    feed_snapshot, resolve_feed_conflict, save_feed_settings, source_revision, transaction_from_feed,
 )
 from aurum.database.transactions import load_transactions
 from aurum.finance.accounts import AccountRegistry, AccountType
@@ -44,7 +46,7 @@ def preview_connection(
     _check_cancelled(cancelled)
     client.check_connection()
     remote_accounts = client.list_accounts()
-    state = feed_snapshot(connection)
+    state = feed_snapshot(connection, include_evidence=False)
     prepared = _validate_mappings(accounts, remote_accounts, mappings, client.today, state["mappings"])
     _validate_handover_history(connection, prepared)
     baseline = source_revision(connection)
@@ -113,7 +115,7 @@ def sync_bank_feeds(
     """
     Download and atomically save each connected account, preserving successful accounts on later failures.
     """
-    state = feed_snapshot(connection)
+    state = feed_snapshot(connection, include_evidence=False)
     if not state["configured"]:
         raise ValueError("Connect Redbark in Setup before syncing bank transactions.")
     _check_cancelled(cancelled)
@@ -128,46 +130,74 @@ def sync_bank_feeds(
             str(error), state["revision"],
         )
         raise
-    remote = {item["id"]: item for item in remote_accounts}
+    remote = {item["id"] for item in remote_accounts}
+
+    def download_account(reader: RedbarkClient, mapping: dict) -> tuple[date, list[dict]]:
+        """
+        Check a single link and follow its complete history without touching SQLite.
+        """
+        _check_cancelled(cancelled)
+        if mapping["external_account_id"] not in remote:
+            raise ValueError("This bank account is no longer returned. Reconnect it in Setup.")
+        _validate_mappings(accounts, remote_accounts, [mapping], reader.today, state["mappings"])
+        checked_through = reader.today
+        return checked_through, reader.list_transactions(mapping["external_account_id"])
+
+    mappings = [item for item in state["mappings"] if item["enabled"]]
     results = []
     was_cancelled = False
-    for mapping in (item for item in state["mappings"] if item["enabled"]):
-        try:
-            _check_cancelled(cancelled)
-            if progress:
-                progress("Syncing " + mapping["name"])
-            if mapping["external_account_id"] not in remote:
-                raise ValueError("This bank account is no longer returned. Reconnect it in Setup.")
-            _validate_mappings(accounts, remote_accounts, [mapping], client.today, state["mappings"])
-            checked_through = client.today
-            records = client.list_transactions(mapping["external_account_id"])
-            _check_cancelled(cancelled)
-            # Validate every record before acquiring a write lock.
-            for payload in records:
-                transaction_from_feed(mapping, payload)
-            if connection.in_transaction:
-                raise ValueError("Another database operation is unfinished.")
-            with connection:
-                connection.execute("BEGIN IMMEDIATE")
-                if verify_configuration:
-                    verify_configuration()
-                if feed_snapshot(connection)["revision"] != state["revision"]:
-                    raise ValueError("Bank connection settings changed during syncing. Sync again.")
+    with ExitStack() as stack:
+        # Fetch at most one account ahead. Only this thread validates the batch and commits it in order.
+        reader = None
+        pending = None
+        if len(mappings) > 1 and type(client) is RedbarkClient:
+            stopped = Event()
+            reader = client.additional_reader(stopped.is_set)
+            if reader is not None:
+                stack.enter_context(reader)
+                worker = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+                stack.callback(stopped.set)
+        for index, mapping in enumerate(mappings):
+            download, pending = pending, None
+            try:
                 _check_cancelled(cancelled)
-                outcome = apply_feed_records(connection, mapping, records, checked_through=checked_through)
-            results.append({"status": "synced", **outcome})
-        except RedbarkCancelled:
-            was_cancelled = True
-            break
-        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
-            # The API client supplies sanitised errors; credentials never enter feed state.
-            message = str(error)
-            _record_sync_error(connection, [mapping["external_account_id"]], message, state["revision"])
-            results.append({
-                "status": "failed", "external_account_id": mapping["external_account_id"],
-                "name": mapping["name"], "error": message, "new_count": 0, "existing_count": 0,
-                "conflict_count": 0, "ignored_count": 0,
-            })
+                if progress:
+                    progress("Syncing " + mapping["name"])
+                if download is not None:
+                    checked_through, records = download.result()
+                else:
+                    if reader is not None and index + 1 < len(mappings):
+                        pending = worker.submit(download_account, reader, mappings[index + 1])
+                    checked_through, records = download_account(client, mapping)
+                _check_cancelled(cancelled)
+                # Validate every record before acquiring a write lock.
+                for payload in records:
+                    transaction_from_feed(mapping, payload)
+                if connection.in_transaction:
+                    raise ValueError("Another database operation is unfinished.")
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    if verify_configuration:
+                        verify_configuration()
+                    if feed_revision(connection) != state["revision"]:
+                        raise ValueError("Bank connection settings changed during syncing. Sync again.")
+                    _check_cancelled(cancelled)
+                    outcome = apply_feed_records(
+                        connection, mapping, records, checked_through=checked_through,
+                    )
+                results.append({"status": "synced", **outcome})
+            except RedbarkCancelled:
+                was_cancelled = True
+                break
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+                # The API client supplies sanitised errors; credentials never enter feed state.
+                message = str(error)
+                _record_sync_error(connection, [mapping["external_account_id"]], message, state["revision"])
+                results.append({
+                    "status": "failed", "external_account_id": mapping["external_account_id"],
+                    "name": mapping["name"], "error": message, "new_count": 0, "existing_count": 0,
+                    "conflict_count": 0, "ignored_count": 0,
+                })
     return {**feed_snapshot(connection), "results": results, "cancelled": was_cancelled}
 
 
@@ -180,7 +210,7 @@ def _record_sync_error(
     """
     with connection:
         connection.execute("BEGIN IMMEDIATE")
-        if feed_snapshot(connection)["revision"] != revision:
+        if feed_revision(connection) != revision:
             return
         for external_id in external_ids:
             connection.execute(

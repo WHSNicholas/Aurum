@@ -29,7 +29,7 @@ from uuid import UUID, uuid4
 from aurum.ai.skills import retired_budget_guidance
 from aurum.database.bank_feeds import feed_snapshot
 from aurum.database.journal import (
-    _check_journal_sources, _ensure_source_row, _write_entry, load_journal_entries,
+    _check_journal_sources, _ensure_source_row, _write_entry, journal_audit_rows, load_journal_entries,
 )
 from aurum.database.transactions import from_sqlite_dollars, load_transactions
 from aurum.finance.accounts import AccountRegistry
@@ -344,11 +344,12 @@ def save_review_outcome(
         request = _require_request(connection, case)
         if (outcome.model, outcome.skill_version) != request:
             raise ValueError("Review provenance must match the reserved model and skill version")
-        before = _check_case(connection, case, accounts)
+        sources = {item.transaction_id: item for item in load_transactions(connection)}
+        before = _check_case(connection, case, accounts, sources=sources)
         if outcome.status == "apply":
             _check_replacements(connection, case, outcome, accounts)
             validate_budget_labels(
-                outcome.entries, accounts, budget, case.entries, transactions=load_transactions(connection),
+                outcome.entries, accounts, budget, case.entries, transactions=sources.values(),
                 transfer_evidence=feed_snapshot(connection)["provenance"],
             )
             if budget is not None:
@@ -656,35 +657,40 @@ def _snapshot(
         return snapshot
     source_ids = {str(identifier) for identifier in wanted}
     entry_ids = {str(entry.id) for entry in entries}
-    cursor = connection.execute("SELECT * FROM journal ORDER BY id")
-    columns = [item[0] for item in cursor.description]
-    source_column = columns.index("transaction_id")
-    entry_column = columns.index("journal_entry_id")
-    snapshot["journal"] = [
-        dict(zip(columns, row)) for row in cursor
-        if row[source_column] in source_ids or row[entry_column] in entry_ids
-    ]
+    snapshot["journal"] = journal_audit_rows(connection, source_ids, entry_ids)
     return snapshot
 
 
 def _check_case(
     connection: sqlite3.Connection, case: ReviewCase, accounts: AccountRegistry,
+    *, sources: dict | None = None,
 ) -> dict:
     """
     Reject outdated answers, incomplete event groups and case facts that differ from the current ledger.
     """
-    snapshot = _snapshot(connection, [item.transaction_id for item in case.transactions], accounts)
+    if sources is None:
+        sources = {item.transaction_id: item for item in load_transactions(connection)}
+    history = load_journal_entries(connection, accounts)
+    snapshot = _snapshot(
+        connection, [item.transaction_id for item in case.transactions], accounts,
+        sources=sources, entries=history,
+    )
     # Manual entries retain one correction interface, including ownership of any linked statement evidence.
-    from aurum.database.manual import manual_claims, manual_owner_ids
+    from aurum.database.manual import load_manual_entries, manual_claims, manual_owner_ids
 
-    protected = manual_claims(connection).keys() | manual_owner_ids(connection).keys()
+    records = load_manual_entries(connection)
+    claims = manual_claims(connection, records=records)
+    protected = claims.keys() | manual_owner_ids(connection, records=records).keys()
     if {item.transaction_id for item in case.transactions} & protected:
         raise ValueError("These sources belong to a manual instruction; edit its original Manual entry")
     context = _context(case.transactions, case.entries)
     if snapshot["context"] != context or _digest(context) != case.revision:
         raise ValueError("This review is stale or omits part of an event; reload it before saving your Response")
+    # The live snapshot has just verified the complete group. Recompute each answer's own subset.
     for answer in case.answers:
-        if answer.revision != review_revision(connection, [answer.transaction_id], accounts):
+        if answer.revision != review_revision(
+            connection, [answer.transaction_id], accounts, sources=sources, entries=history,
+        ):
             raise ValueError("An answer belongs to older accounting; reload the review before saving your Response")
     return snapshot
 

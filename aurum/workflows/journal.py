@@ -17,6 +17,7 @@ evidence for ambiguity. Snapshots expose saved facts without making AI calls mer
 # %% 0. Preamble ---------------------------------------------------------------------------------------------
 # Imports
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack
 from functools import cache
 from pathlib import Path
@@ -62,6 +63,25 @@ TRANSFER_REVIEW_REASON = "A possible internal transfer has no unique eligible co
 
 
 # %% 1. Journal Processing -----------------------------------------------------------------------------------
+def journal_client(
+    stack: ExitStack, client_factory: Callable[[], AbstractContextManager[ChatGPTConnection]],
+    model: str, progress: Callable[[str], None] | None = None,
+) -> Callable[[], ChatGPTConnection]:
+    """
+    Select the requested model once if any stage needs inference, scoped to the caller's job.
+    """
+    @cache
+    def get_client() -> ChatGPTConnection:
+        """
+        Keep sign-in, the model catalogue and connection lifetime on the coordinating thread.
+        """
+        if progress:
+            progress(f"Connecting to ChatGPT with {model}...")
+        return _select_client(stack, client_factory, model)
+
+    return get_client
+
+
 def process_journal(
     connection: sqlite3.Connection,
     accounts: AccountRegistry,
@@ -72,6 +92,7 @@ def process_journal(
     budget: BudgetSettings | None = None,
     quote_fetcher: Callable | None = None,
     client_factory: Callable[[], AbstractContextManager[ChatGPTConnection]] = connect,
+    client_provider: Callable[[], ChatGPTConnection] | None = None,
     progress: Callable[[str], None] | None = None,
     period: ReportPeriod | None = None,
     report_settings: ReportSettings | None = None,
@@ -89,6 +110,7 @@ def process_journal(
         budget: Shared cash-flow roles and deterministic categories used to validate automatic posting.
         quote_fetcher: Optional synthetic market provider used by isolated checks.
         client_factory: Connection factory, replaceable with a synthetic client for local checks.
+        client_provider: Optional shared model selection for accounting and guidance in one desktop job.
         progress: Optional callback for brief stage messages; library calls are quiet by default.
         period: Optional reporting month; linked sources stay together and unrelated months are not written.
         cancelled: Stop before the next batch while finishing any current atomic result.
@@ -102,51 +124,53 @@ def process_journal(
         sqlite3.Error: Decisions or journal entries cannot be stored safely.
     """
     report = progress or (lambda message: None)
-    source_ids, manual_ids = _processing_scope(connection, accounts, period)
-    report("Reading saved reviews and manual instructions...")
-    counts = {
-        "entries_created": 0, "linked_sources": 0,
-        "already_posted": len(posted_transaction_ids(connection) & source_ids) if source_ids is not None
-        else len(posted_transaction_ids(connection)),
-        "requests": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
-        "reviews_applied": 0, "review_questions": 0, "review_failed": 0,
-        "manual_posted": 0, "manual_questions": 0, "manual_failed": 0,
-    }
-    if cancelled and cancelled():
-        counts["stopped"] = 1
-        return _summary(connection, counts, transaction_ids=source_ids, manual_ids=manual_ids)
-    skill = load_categorisation_skill()
-    session = prepare_reviews(connection, accounts, retry_errors=retry_errors, budget=budget)
-    if source_ids is not None:
-        session.cases = [
-            case for case in session.cases
-            if any(row.transaction_id in source_ids for row in case.transactions)
-        ]
-        source_ids.update(row.transaction_id for case in session.cases for row in case.transactions)
-    manual_skill = load_manual_skill()
-    manual_session = prepare_manuals(
-        connection, accounts, retry_errors=retry_errors, skill_version=manual_skill.version,
-        securities=securities, budget=budget, manual_ids=manual_ids,
-    )
-    if source_ids is not None:
-        source_ids.update(identifier for case in manual_session.cases for identifier in case.required_sources)
+    if connection.in_transaction:
+        raise ValueError("Finish the pending database write before preparing the journal")
+    # Review and manual preparation see one consistent ledger. Release the read before any write or API call.
+    with connection:
+        connection.execute("BEGIN")
+        journal = JournalRead(connection, accounts, securities=None)
+        source_ids, manual_ids = _processing_scope(connection, accounts, period, snapshot=journal)
+        report("Reading saved reviews and manual instructions...")
+        counts = {
+            "entries_created": 0, "linked_sources": 0,
+            "already_posted": len(journal.by_source.keys() & source_ids) if source_ids is not None
+            else len(journal.by_source),
+            "requests": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+            "reviews_applied": 0, "review_questions": 0, "review_failed": 0,
+            "manual_posted": 0, "manual_questions": 0, "manual_failed": 0,
+        }
+        if cancelled and cancelled():
+            counts["stopped"] = 1
+            return _summary(
+                connection, counts, transaction_ids=source_ids, manual_ids=manual_ids, snapshot=journal,
+            )
+        skill = load_categorisation_skill()
+        session = prepare_reviews(
+            connection, accounts, retry_errors=retry_errors, budget=budget, snapshot=journal,
+        )
+        if source_ids is not None:
+            session.cases = [
+                case for case in session.cases
+                if any(row.transaction_id in source_ids for row in case.transactions)
+            ]
+            source_ids.update(row.transaction_id for case in session.cases for row in case.transactions)
+        manual_skill = load_manual_skill()
+        manual_session = prepare_manuals(
+            connection, accounts, retry_errors=retry_errors, skill_version=manual_skill.version,
+            securities=securities, budget=budget, manual_ids=manual_ids, snapshot=journal, processing=True,
+        )
+        if source_ids is not None:
+            source_ids.update(
+                identifier for case in manual_session.cases for identifier in case.required_sources
+            )
+    del journal
     if cancelled and cancelled():
         counts["stopped"] = 1
         return _summary(connection, counts, transaction_ids=source_ids, manual_ids=manual_ids)
     prepare_journal(connection, accounts, transaction_ids=source_ids)
     with ExitStack() as stack:
-        client = None
-
-        def get_client() -> ChatGPTConnection:
-            """
-            Open and select a model only when work needs inference, then share the connection this run.
-            """
-            nonlocal client
-            if client is None:
-                report(f"Connecting to ChatGPT with {model}...")
-                client = _select_client(stack, client_factory, model)
-            return client
-
+        get_client = client_provider or journal_client(stack, client_factory, model, progress)
         if not (cancelled and cancelled()):
             coordinate_manuals(connection, accounts, manual_session, session)
             process_manuals(
@@ -185,6 +209,7 @@ def learn_from_reviews(
     retry_errors: bool = False,
     guidance_path: Path,
     client_factory: Callable[[], AbstractContextManager[ChatGPTConnection]] = connect,
+    client_provider: Callable[[], ChatGPTConnection] | None = None,
     progress: Callable[[str], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
     budget: BudgetSettings | None = None,
@@ -199,17 +224,7 @@ def learn_from_reviews(
     skill = load_categorisation_skill()
     try:
         with ExitStack() as stack:
-            client = None
-
-            def get_client() -> ChatGPTConnection:
-                """
-                Share one model connection across the guidance batches that need it.
-                """
-                nonlocal client
-                if client is None:
-                    client = _select_client(stack, client_factory, model)
-                return client
-
+            get_client = client_provider or journal_client(stack, client_factory, model, progress)
             process_guidance(
                 connection, accounts, get_client, counts, model=model, skill=skill, retry_errors=retry_errors,
                 progress=progress, cancelled=cancelled, budget=budget,
@@ -627,77 +642,105 @@ def _classify_transactions(
     A failed request leaves decisions available for an explicit retry.
     """
     report = progress or (lambda message: None)
-    for start in range(0, len(transactions), MAX_BATCH_SIZE):
-        if cancelled and cancelled():
-            return
-        candidates = transactions[start:start + MAX_BATCH_SIZE]
-        reserved = set(reserve_decisions(
-            connection, [row.transaction_id for row in candidates], model, skill.version,
-            accounts=accounts, retry_errors=retry_errors,
-        ))
-        batch = [row for row in candidates if row.transaction_id in reserved]
-        if not batch:
-            continue
-        report(f"AI: categorising {len(batch)} bank transactions with {model}...")
-        counts["requests"] += 1
-        try:
-            decisions, usage = classify_batch(
-                client, batch, accounts, skill=skill, guidance=load_active_guidance(connection),
-                explicit_memory=load_explicit_memory(connection), budget=budget,
-            )
-        except (ChatGPTError, ValueError, OSError) as error:
-            record_usage(counts, getattr(error, "usage", {}))
-            # These exception types carry messages written by Aurum, without raw provider output.
-            reason = str(error) if isinstance(error, (ChatGPTError, CategorisationBatchError)) else (
-                "The request failed or its complete response did not pass validation."
-            )
-            save_decisions(connection, [
-                Decision(
-                    transaction_id=row.transaction_id, status="failed", model=model,
-                    prompt_version=skill.version,
-                    reason=reason,
-                )
-                for row in batch
-            ], accounts)
-            report("Bank categorisation failed; earlier results are saved. An explicit retry is needed.")
-            break
-
-        batch_rows = {row.transaction_id: row for row in batch}
-        entries = {}
-        validated = []
-        for decision in decisions:
-            if decision.status != "classified":
-                validated.append(decision)
-                continue
-            row = batch_rows[decision.transaction_id]
-            selected = next(item for item in accounts.accounts.values() if item.id == decision.account_id)
-            question = None
-            if budget is not None and selected.key in budget.investment_accounts and (
-                report_settings is None or selected.key not in report_settings.account_investments
-            ):
-                question = (
-                    "Is this a transfer to brokerage cash or a security purchase? "
-                    "Confirm the account and actual units or trade facts in a manual entry in Transactions."
-                )
-            entry = _classification_entry(row, decision, accounts, budget=budget)
-            issues = project_budget_entry(entry, accounts, budget).issues if budget is not None else ()
-            if issues:
-                question = " ".join(issue.message for issue in issues)
-            if question:
-                validated.append(Decision(
-                    transaction_id=row.transaction_id, status="needs_review", model=model,
-                    prompt_version=skill.version, reason="This movement needs supported accounting facts.",
-                    question=question,
+    # Independent bank batches may wait for the model together. Only this thread reserves sources,
+    # reads saved notes and commits results. Finish both in input order before starting more work.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for first in range(0, len(transactions), 2 * MAX_BATCH_SIZE):
+            if cancelled and cancelled():
+                return
+            guidance = load_active_guidance(connection)
+            memory = load_explicit_memory(connection)
+            pending = []
+            for start in (first, first + MAX_BATCH_SIZE):
+                if start >= len(transactions) or (cancelled and cancelled()):
+                    break
+                candidates = transactions[start:start + MAX_BATCH_SIZE]
+                reserved = set(reserve_decisions(
+                    connection, [row.transaction_id for row in candidates], model, skill.version,
+                    accounts=accounts, retry_errors=retry_errors,
                 ))
-            else:
-                entries[decision.transaction_id] = entry
-                validated.append(decision)
-        decisions = validated
-        save_categorisation_batch(connection, decisions, entries, accounts, budget=budget)
-        record_usage(counts, usage)
-        counts["entries_created"] += len(entries)
-        counts["linked_sources"] += len(entries)
-        posted.update(entries)
+                batch = [row for row in candidates if row.transaction_id in reserved]
+                if not batch:
+                    continue
+                report(f"AI: categorising {len(batch)} bank transactions with {model}...")
+                counts["requests"] += 1
+                request = pool.submit(
+                    classify_batch, client, batch, accounts, skill=skill, guidance=guidance,
+                    explicit_memory=memory, budget=budget,
+                )
+                pending.append((batch, request))
+
+            failed = False
+            for batch, request in pending:
+                try:
+                    decisions, usage = request.result()
+                except (ChatGPTError, ValueError, OSError) as error:
+                    record_usage(counts, getattr(error, "usage", {}))
+                    # Never include unvalidated provider text in a saved failure.
+                    reason = str(error) if isinstance(error, (ChatGPTError, CategorisationBatchError)) else (
+                        "The request failed or its complete response did not pass validation."
+                    )
+                    save_decisions(connection, [
+                        Decision(
+                            transaction_id=row.transaction_id, status="failed", model=model,
+                            prompt_version=skill.version, reason=reason,
+                        )
+                        for row in batch
+                    ], accounts)
+                    failed = True
+                    continue
+                _save_classifications(
+                    connection, batch, decisions, accounts, counts, posted, model=model,
+                    skill=skill, budget=budget, report_settings=report_settings,
+                )
+                record_usage(counts, usage)
+            if failed:
+                report("Bank categorisation failed. Successful batches are saved. Process again to retry.")
+                return
+
+
+def _save_classifications(
+    connection: sqlite3.Connection, batch: list[Transaction], decisions: list[Decision],
+    accounts: AccountRegistry, counts: dict[str, int], posted: set[UUID], *,
+    model: str, skill: Skill, budget: BudgetSettings | None, report_settings: ReportSettings | None,
+) -> None:
+    """
+    Apply the existing budget and posting checks to a single completed bank response.
+    """
+    batch_rows = {row.transaction_id: row for row in batch}
+    entries = {}
+    validated = []
+    for decision in decisions:
+        if decision.status != "classified":
+            validated.append(decision)
+            continue
+        row = batch_rows[decision.transaction_id]
+        selected = next(item for item in accounts.accounts.values() if item.id == decision.account_id)
+        question = None
+        if budget is not None and selected.key in budget.investment_accounts and (
+            report_settings is None or selected.key not in report_settings.account_investments
+        ):
+            question = (
+                "Is this a transfer to brokerage cash or a security purchase? "
+                "Confirm the account and actual units or trade facts in a manual entry in Transactions."
+            )
+        entry = _classification_entry(row, decision, accounts, budget=budget)
+        issues = project_budget_entry(entry, accounts, budget).issues if budget is not None else ()
+        if issues:
+            question = " ".join(issue.message for issue in issues)
+        if question:
+            validated.append(Decision(
+                transaction_id=row.transaction_id, status="needs_review", model=model,
+                prompt_version=skill.version, reason="This movement needs supported accounting facts.",
+                question=question,
+            ))
+        else:
+            entries[decision.transaction_id] = entry
+            validated.append(decision)
+    save_categorisation_batch(connection, validated, entries, accounts, budget=budget)
+    counts["entries_created"] += len(entries)
+    counts["linked_sources"] += len(entries)
+    posted.update(entries)
 
 
 def _check_sources(transactions: list[Transaction], accounts: dict[UUID, Account]) -> None:

@@ -16,13 +16,15 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from http.client import HTTPException, HTTPSConnection
 import json
 import math
 import ssl
+from threading import Lock
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener, getproxies
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import truststore
@@ -88,11 +90,43 @@ class RedbarkClient:
         self._api_key = api_key
         self._cancel = cancel or (lambda: False)
         self._progress = progress or (lambda message: None)
-        self._transport = transport or _http_get
+        self._transport = transport
+        self._context = None
+        self._connection = None
+        self._opener = None
         self._today = today
         self.timezone = ZoneInfo("UTC")
         self._checked = False
-        self._requests = {"cheap": deque(), "heavy": deque()}
+        self._limits = _RequestLimits()
+
+    def __enter__(self) -> "RedbarkClient":
+        """
+        Keep HTTPS resources private to one connection check, setup or sync.
+        """
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        """
+        Release the socket even when a read fails or the user stops the operation.
+        """
+        self._close_connection()
+
+    def additional_reader(self, stopped: Callable[[], bool]) -> "RedbarkClient | None":
+        """
+        Give a second reader its own socket but share access checks, throttling and cancellation.
+
+        Custom clients and injected transports may depend on sequential reads.
+        """
+        if self._transport is not None:
+            return None
+        reader = RedbarkClient(
+            self._api_key, cancel=lambda: stopped() or self._cancel(), progress=self._progress,
+            today=self._today,
+        )
+        reader._checked = self._checked
+        reader.timezone = self.timezone
+        reader._limits = self._limits
+        return reader
 
     @property
     def today(self) -> date:
@@ -232,11 +266,13 @@ class RedbarkClient:
             self._check_cancelled()
             self._pace("heavy" if urlsplit(url).path == "/v2/transactions" else "cheap")
             try:
-                response = self._transport(url, {
+                transport = self._transport or self._http_get
+                response = transport(url, {
                     "Authorization": f"Bearer {self._api_key}", "Redbark-Version": API_VERSION,
                     "Accept": "application/json", "User-Agent": "Aurum/Redbark",
                 }, 30.0)
-            except (URLError, TimeoutError, OSError):
+            except (HTTPException, URLError, TimeoutError, OSError):
+                self._close_connection()
                 if attempt == 2:
                     raise RedbarkError(
                         "Could not reach Redbark. Check your connection and try Sync again.",
@@ -247,12 +283,13 @@ class RedbarkClient:
             if not isinstance(response, RedbarkResponse) or len(response.body) > MAX_RESPONSE_BYTES:
                 raise RedbarkError("Redbark returned an invalid response.", code="invalid_response")
             headers = {str(key).lower(): str(value) for key, value in response.headers.items()}
-            if response.status in (429, 503) and attempt < 2:
+            if response.status in (429, 503):
                 delay = _retry_after(headers.get("retry-after"), attempt)
+                self._limits.defer(delay)
+                if attempt == 2:
+                    raise _response_error(response)
                 if delay > 60:
                     raise RedbarkError("Redbark is temporarily busy. Wait a little before trying Sync again.")
-                self._progress("Waiting for Redbark…")
-                self._wait(delay)
                 continue
             if response.status != 200:
                 raise _response_error(response)
@@ -267,17 +304,14 @@ class RedbarkClient:
 
     def _pace(self, tier: str) -> None:
         """
-        Keep this client's sequential reads within the documented per-minute request limits.
+        Recheck the shared allowance after sleeping in case a peer used a slot or received retry advice.
         """
-        times = self._requests[tier]
-        now = time.monotonic()
-        while times and now - times[0] >= 60:
-            times.popleft()
-        if len(times) >= (30 if tier == "heavy" else 60):
-            self._progress("Waiting for the bank request allowance…")
-            self._wait(max(0, 60 - (now - times[0])) + 0.05)
-            times.popleft()
-        times.append(time.monotonic())
+        while True:
+            delay, retry = self._limits.reserve(tier)
+            if not delay:
+                return
+            self._progress("Waiting for Redbark…" if retry else "Waiting for the bank request allowance…")
+            self._wait(delay)
 
     def _wait(self, seconds: float) -> None:
         """
@@ -296,6 +330,46 @@ class RedbarkClient:
         if self._cancel():
             raise RedbarkCancelled("Bank sync stopped. Previously saved transactions are unchanged.")
 
+    def _close_connection(self) -> None:
+        """
+        Discard a stale or finished HTTPS connection without touching an injected transport.
+        """
+        if self._connection is not None:
+            self._connection.close()
+            self._connection = None
+
+    def _http_get(self, url: str, headers: dict[str, str], timeout: float) -> RedbarkResponse:
+        """
+        Reuse one direct HTTPS connection for checked Redbark paths. Keep urllib's system proxy handling.
+        """
+        if self._context is None:
+            context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            proxies = getproxies()
+            if "https" in proxies:
+                self._opener = build_opener(
+                    ProxyHandler(proxies), _NoRedirect(), HTTPSHandler(context=context),
+                )
+            self._context = context
+        if self._opener is not None:
+            try:
+                response = self._opener.open(Request(url, headers=headers, method="GET"), timeout=timeout)
+            except HTTPError as error:
+                response = error
+        else:
+            # A fixed origin and relative request target prevent redirects from forwarding credentials.
+            if self._connection is None:
+                self._connection = HTTPSConnection("api.redbark.com", timeout=timeout, context=self._context)
+            parsed = urlsplit(url)
+            target = parsed.path + ("?" + parsed.query if parsed.query else "")
+            self._connection.request("GET", target, headers=headers)
+            response = self._connection.getresponse()
+        with response:
+            body = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(body) > MAX_RESPONSE_BYTES or getattr(response, "length", None):
+                self._close_connection()
+                raise RedbarkError("Redbark returned an invalid response.", code="invalid_response")
+            return RedbarkResponse(response.code, dict(response.headers.items()), body)
+
 
 # %% 2. History Range ----------------------------------------------------------------------------------------
 def redbark_history_start(today: date) -> date:
@@ -309,6 +383,45 @@ def redbark_history_start(today: date) -> date:
 
 
 # %% 3. Helpers ----------------------------------------------------------------------------------------------
+class _RequestLimits:
+    """
+    Reserve requests across both sync readers without holding a lock over a wait or network operation.
+    """
+
+    def __init__(self) -> None:
+        """
+        Count cheap and heavy reads separately and honour server cooldowns across both tiers.
+        """
+        self._lock = Lock()
+        self._requests = {"cheap": deque(), "heavy": deque()}
+        self._retry_at = 0.0
+
+    def defer(self, seconds: float) -> None:
+        """
+        A shorter retry delay must never override a longer one from another account.
+        """
+        with self._lock:
+            self._retry_at = max(self._retry_at, time.monotonic() + seconds)
+
+    def reserve(self, tier: str) -> tuple[float, bool]:
+        """
+        Claim one available slot or return the required wait and whether Redbark requested it.
+        """
+        with self._lock:
+            now = time.monotonic()
+            if self._retry_at > now:
+                if self._retry_at - now > 60:
+                    raise RedbarkError("Redbark is temporarily busy. Wait a little before trying Sync again.")
+                return self._retry_at - now, True
+            times = self._requests[tier]
+            while times and now - times[0] >= 60:
+                times.popleft()
+            if len(times) >= (30 if tier == "heavy" else 60):
+                return 60.05 - (now - times[0]), False
+            times.append(now)
+            return 0.0, False
+
+
 class _NoRedirect(HTTPRedirectHandler):
     """
     Reject all redirects so an Authorization header never follows a remote redirect target.
@@ -319,22 +432,6 @@ class _NoRedirect(HTTPRedirectHandler):
         Let urllib report the redirect status to the safe error handler instead of following it.
         """
         return None
-
-
-def _http_get(url: str, headers: dict[str, str], timeout: float) -> RedbarkResponse:
-    """
-    Read one HTTPS response using macOS/system trust and a fixed maximum response size.
-    """
-    context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    opener = build_opener(_NoRedirect(), HTTPSHandler(context=context))
-    request = Request(url, headers=headers, method="GET")
-    try:
-        response = opener.open(request, timeout=timeout)
-    except HTTPError as error:
-        response = error
-    with response:
-        body = response.read(MAX_RESPONSE_BYTES + 1)
-        return RedbarkResponse(response.code, dict(response.headers.items()), body)
 
 
 def _check_url(url: str, expected_path: str | None = None) -> None:

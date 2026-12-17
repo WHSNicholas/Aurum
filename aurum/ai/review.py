@@ -177,8 +177,9 @@ def review_batch(
         cases, accounts, guidance, questions=questions, budget=budget, report_settings=report_settings,
         explicit_memory=explicit_memory, transfer_evidence=transfer_evidence,
     )
+    rule = payload["budget_policy"].pop("rule")
     response, usage = client.request(
-        instructions=skill.instructions + "\n\n" + budget_policy(budget)["rule"], payload=payload,
+        instructions=skill.instructions + "\n\n" + rule, payload=payload,
         output_schema=_response_schema(references, sources, accounts, guidance_refs, budget),
     )
     grouped = _read_response(response, references, usage)
@@ -273,8 +274,9 @@ def learn_guidance_batch(
         }},
         "required": ["outcomes"],
     }
+    rule = payload["budget_policy"].pop("rule")
     response, usage = client.request(
-        instructions=skill.instructions + "\n\n" + budget_policy(budget)["rule"],
+        instructions=skill.instructions + "\n\n" + rule,
         payload=payload, output_schema=schema,
     )
     grouped = _read_response(response, references, usage)

@@ -143,6 +143,9 @@ Connected workspaces sync automatically once when opened. Ordinary refresh does 
 You can also click **Sync** on Transactions. Syncing imports settled bank transactions; it does not run AI
 or post journal entries. Click **Process** separately when you want to prepare the journal.
 Redbark may return cached bank activity, so a successful check does not guarantee a live bank refresh.
+For linked accounts, Aurum can download two histories at once. It checks the full available history for
+late postings and changes, so large syncs may still pause for Redbark's request limits. Each account
+is saved separately once its download is complete and validated.
 
 Repeated syncing recognises Redbark's account and transaction IDs, skips previously imported records and
 preserves posted entries. A new transaction ID is imported separately, even if its amount, description or
@@ -284,6 +287,8 @@ The page opens on **6M**. The daily charts cover 28 days for **4W**, 84 days for
 reporting months included in **6M**, **1Y** and **All**. History begins with the first posted entry.
 Short ranges mark Sundays on the daily charts. Longer ranges mark the first of each calendar month.
 Exact dollar amounts on Analysis use two decimals and ungrouped digits, such as **$12500.00**.
+The vertical scales on Account Balances and Cash Flow start at $0 and extend below it whenever
+the selected range includes negative values.
 
 - **Net Worth** plots each day's closing balance, with Assets and Liabilities centred below the chart.
   The right-hand figures show the dollar and percentage change since the first visible day. Hover over
@@ -489,8 +494,10 @@ drafts. The bin beside a saved pending response withdraws that response. Failed 
 their error visible when you select another item.
 
 Click **Process** after saving answers. It handles saved manual instructions and reviews before ordinary bank
-categorisation. It retries failed/interrupted work, skips unchanged
-completed work and learns eligible accepted-review guidance. Stop finishes the current safe step before stopping.
+categorisation. It retries failed or interrupted work, skips unchanged completed work and learns from
+eligible accepted reviews. Aurum can send two independent batches of up to 20 bank transactions each
+to ChatGPT at once. **Stop** lets batches already underway finish. If one request fails, Aurum still
+saves the other successful batch. Click **Process** again to retry the remaining work.
 
 ## Remembering guidance
 

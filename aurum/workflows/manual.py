@@ -72,7 +72,7 @@ def prepare_manuals(
     retry_errors: bool = False, skill_version: str | None = None,
     securities: SecurityRegistry | None = None, budget: BudgetSettings | None = None,
     manual_ids: set[UUID] | None = None, persist_questions: bool = True,
-    snapshot: "JournalRead | None" = None,
+    snapshot: "JournalRead | None" = None, processing: bool = False,
     display_month_scope: Callable[[int, int], set[UUID]] | None = None,
 ) -> ManualSession:
     """
@@ -81,9 +81,12 @@ def prepare_manuals(
     Other instructions' claims still protect their evidence. Only selected instructions may acquire new
     questions or requests, and complete existing events remain available as context for corrections.
     A display snapshot returns blockers and questions without building processing cases. A full-history
-    read can supply each instruction's processing scope to retain cross-month warnings.
+    read can supply each instruction's processing scope to retain cross-month warnings. Process shares
+    its own read transaction across case preparation. Reservation and application still reread live facts.
     """
     session = ManualSession()
+    if processing and not connection.in_transaction:
+        snapshot = None
     transactions = snapshot.transactions if snapshot else load_transactions(connection)
     entries = snapshot.entries if snapshot else load_journal_entries(connection, accounts)
     if snapshot is None:
@@ -98,7 +101,7 @@ def prepare_manuals(
         by_id, by_entry, by_source = snapshot.sources, snapshot.by_entry, snapshot.by_source
         # Completed entries retain their ownership and revision in the journal view. Only unresolved
         # instructions can block bank activity or produce a new local question.
-        records = [
+        records = snapshot.manuals if processing else [
             row for row in snapshot.manuals if row["status"] not in {"applied", "superseded", "withdrawn"}
         ]
         if not records:
@@ -117,13 +120,6 @@ def prepare_manuals(
         unresolved = record["status"] in {"pending", "requesting", "needs_review", "failed", "unsupported"}
         try:
             sources, linked = _manual_links(record, by_id, by_entry, by_source)
-            # Only Process needs monthly AI evidence, memory and an independently verified case revision.
-            case = None
-            if snapshot is None:
-                case = _build_case(
-                    connection, record, transactions, entries, accounts, by_id, sources, linked,
-                    catalogue_revision=catalogue_revision, budget=budget,
-                )
             if unresolved:
                 for source in sources:
                     session.blocking_manuals.setdefault(source, identifier)
@@ -137,6 +133,13 @@ def prepare_manuals(
                 record, skill_version=skill_version, retry_errors=retry_errors,
                 catalogue_revision=catalogue_revision, budget_version=budget_version,
             ):
+                # Only eligible instructions need monthly AI evidence, memory and a case revision.
+                case = None
+                if snapshot is None or processing:
+                    case = _build_case(
+                        connection, record, transactions, entries, accounts, by_id, sources, linked,
+                        catalogue_revision=catalogue_revision, budget=budget, snapshot=snapshot,
+                    )
                 pending.append((record["submission"], sources, case))
             if unresolved:
                 session.blocked.update(sources)
@@ -171,10 +174,11 @@ def coordinate_manuals(
     """
     Stop competing manual and bank-review answers before either workflow spends tokens.
     """
-    owners = manual_owner_ids(connection)
-    claims = manual_claims(connection)
     review_sources = set()
-    if reviews is not None:
+    if reviews is not None and reviews.cases:
+        records = load_manual_entries(connection)
+        owners = manual_owner_ids(connection, records=records)
+        claims = manual_claims(connection, records=records)
         retained = []
         for case in reviews.cases:
             owned = {owners[row.transaction_id] for row in case.transactions if row.transaction_id in owners}
@@ -450,6 +454,7 @@ def _build_case(
     connection, record: dict, transactions: list[Transaction], entries: list[JournalEntry],
     accounts: AccountRegistry, by_id: dict, candidates: set[UUID], selected_entries: tuple, *,
     catalogue_revision: str | None = None, budget: BudgetSettings | None = None,
+    snapshot: "JournalRead | None" = None,
 ) -> ManualCase:
     """
     Supply processing with nearby statement evidence and the instruction's complete source groups.
@@ -457,8 +462,8 @@ def _build_case(
     submission = record["submission"]
     selected = tuple(by_id[identifier] for identifier in sorted(candidates, key=str))
     # Monthly evidence is shared read-only context, never an exclusive claim on every bank row.
-    owners = manual_owner_ids(connection)
-    claims = manual_claims(connection)
+    owners = snapshot.owners if snapshot else manual_owner_ids(connection)
+    claims = snapshot.claims if snapshot else manual_claims(connection)
     unavailable = {
         key for key, owner in owners.items() | claims.items() if owner != submission.id
     }
@@ -482,9 +487,12 @@ def _build_case(
         "transactions": [row.model_dump(mode="json") for row in evidence],
         "entries": [entry.model_dump(mode="json") for entry in evidence_entries],
     }, sort_keys=True).encode()).hexdigest()
+    context = {"sources": by_id, "history": entries} if snapshot else {}
     return ManualCase(
         submission=submission,
-        revision=manual_case_revision(connection, submission, selected, selected_entries, accounts),
+        revision=manual_case_revision(
+            connection, submission, selected, selected_entries, accounts, **context,
+        ),
         transactions=selected, required_sources=tuple(sorted(candidates, key=str)), entries=selected_entries,
         question=record.get("question"), catalogue_revision=catalogue_revision,
         budget_revision=budget_revision(budget), memory_revision=memory_revision(connection),

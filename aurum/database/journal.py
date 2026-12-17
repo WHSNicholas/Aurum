@@ -24,6 +24,7 @@ that table remain readable, and unlabelled entries retain their original seriali
 # %% 0. Preamble ---------------------------------------------------------------------------------------------
 # Imports
 from decimal import Decimal
+import json
 import sqlite3
 from uuid import UUID
 
@@ -147,6 +148,29 @@ def posted_transaction_ids(connection: sqlite3.Connection) -> set[UUID]:
     }
 
 
+def journal_audit_rows(
+    connection: sqlite3.Connection, source_ids: set[str], entry_ids: set[str],
+) -> list[dict]:
+    """
+    Read the raw source rows and complete events in their original order for a processing audit.
+
+    Both identifiers are indexed. JSON arrays keep the number of SQL parameters independent of group size.
+    """
+    if not source_ids and not entry_ids:
+        return []
+    cursor = connection.execute(
+        """
+        SELECT * FROM journal
+        WHERE transaction_id IN (SELECT value FROM json_each(?))
+           OR journal_entry_id IN (SELECT value FROM json_each(?))
+        ORDER BY id
+        """,
+        (json.dumps(list(source_ids)), json.dumps(list(entry_ids))),
+    )
+    columns = [item[0] for item in cursor.description]
+    return [dict(zip(columns, row)) for row in cursor]
+
+
 def _prepare_journal(
     connection: sqlite3.Connection, accounts: AccountRegistry, *, transaction_ids: set[UUID] | None = None,
 ) -> None:
@@ -209,15 +233,20 @@ def _ensure_source_row(
 
 def _write_entry(
     connection: sqlite3.Connection, entry: JournalEntry, accounts: AccountRegistry,
+    *, history: list[JournalEntry] | None = None,
 ) -> None:
     """
     Insert ordered posting rows within the caller's transaction.
+
+    A batch may supply the ledger read under its write lock, including all earlier inserts in that batch.
     """
     if connection.execute(
         "SELECT 1 FROM journal WHERE journal_entry_id = ?", (str(entry.id),)
     ).fetchone():
         raise sqlite3.IntegrityError("A journal entry with this UUID already exists")
-    validate_investment_change(entry, load_journal_entries(connection, accounts), accounts)
+    if history is None:
+        history = load_journal_entries(connection, accounts)
+    validate_investment_change(entry, history, accounts)
     by_id = {account.id: account for account in accounts.accounts.values()}
     for number, line in enumerate(entry.lines, start=1):
         account = by_id[line.account_id]

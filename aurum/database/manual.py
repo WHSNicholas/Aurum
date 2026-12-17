@@ -28,7 +28,7 @@ from aurum.database.database import MANUAL_COLUMNS
 from aurum.database.memory import memory_revision
 from aurum.database.journal import (
     _check_investment_securities, _check_journal_sources, _ensure_source_row, _write_entry,
-    load_journal_entries,
+    journal_audit_rows, load_journal_entries,
 )
 from aurum.database.reviews import (
     _context, _digest, _json, _now, _require_idle, _write_review_edit,
@@ -233,14 +233,20 @@ def submit_review_responses(
 
 def manual_case_revision(
     connection: sqlite3.Connection, submission: ManualInput, transactions, entries,
-    accounts: AccountRegistry,
+    accounts: AccountRegistry, *, sources: dict | None = None, history: list | None = None,
 ) -> str:
     """
     Fingerprint candidate facts and complete events, rejecting stale or incomplete context.
+
+    Shared sources and history must come from the same transaction as the revision check.
     """
     expected = _context(transactions, entries)
+    if sources is None:
+        sources = {item.transaction_id: item for item in load_transactions(connection)}
+    if history is None:
+        history = load_journal_entries(connection, accounts)
     actual = _live_context(
-        connection, {item.transaction_id for item in transactions}, {entry.id for entry in entries}, accounts,
+        {item.transaction_id for item in transactions}, {entry.id for entry in entries}, sources, history,
     )
     if actual != expected:
         raise ValueError("Manual candidates are stale or omit part of an existing event")
@@ -267,12 +273,16 @@ def load_opening_entry_ids(connection: sqlite3.Connection) -> set[UUID]:
     return identifiers
 
 
-def manual_owner_ids(connection: sqlite3.Connection) -> dict[UUID, UUID]:
+def manual_owner_ids(
+    connection: sqlite3.Connection, *, records: list[dict] | None = None,
+) -> dict[UUID, UUID]:
     """
     Map posted source transactions to the manual instruction that owns their current event.
     """
+    if records is None:
+        records = load_manual_entries(connection)
     owners = {}
-    for record in load_manual_entries(connection):
+    for record in records:
         if record["journal_entry_id"] is None:
             continue
         for (source,) in connection.execute(
@@ -472,10 +482,12 @@ def save_manual_outcome(
     with connection:
         connection.execute("BEGIN IMMEDIATE")
         saved = _require_request(connection, case)
-        _check_case(connection, case, accounts)
+        # Reuse only the accounting read under this write lock and only until replacement starts.
+        sources = {item.transaction_id: item for item in load_transactions(connection)}
+        history = load_journal_entries(connection, accounts)
+        _check_case(connection, case, accounts, sources=sources, history=history)
         if (outcome.model, outcome.skill_version) != (saved["model"], saved["skill_version"]):
             raise ValueError("Manual provenance must match the reserved model and skills")
-        before = _audit_snapshot(connection, case)
         event_id = saved["journal_entry_id"]
         entry = outcome.entry
         if outcome.status == "apply":
@@ -483,28 +495,29 @@ def save_manual_outcome(
                 raise ValueError("A virtual-pot instruction cannot create journal postings")
             if entry is None:
                 raise ValueError("An applied manual outcome needs a complete entry")
-            selected_case = _selected_case(connection, case, entry, accounts)
+            selected_case = _selected_case(connection, case, entry, accounts, sources, history)
             _check_claims(connection, selected_case)
             before = _audit_snapshot(connection, selected_case)
-            replaced = _check_replacement(connection, case, outcome, saved, accounts, securities)
+            replaced = _check_replacement(connection, case, outcome, saved, accounts, securities, history)
             entry = preserve_budget_categories((entry,), tuple(replaced))[0]
             entry = preserve_account_investments((entry,), tuple(replaced))[0]
             validate_budget_labels(
-                (entry,), accounts, budget, tuple(replaced), transactions=load_transactions(connection),
+                (entry,), accounts, budget, tuple(replaced), transactions=sources.values(),
                 transfer_evidence=feed_snapshot(connection)["provenance"],
             )
             outcome = ManualOutcome.model_validate({**outcome.model_dump(), "entry": entry})
             if outcome.withdrawal is None and not (
                 outcome.investment is not None and outcome.investment.operation == "sell"
             ):
-                _check_plain_investment_receipt(connection, entry, accounts, budget)
-            _replace_entry(connection, replaced, outcome, accounts)
+                _check_plain_investment_receipt(connection, entry, accounts, budget, history=history)
+            _replace_entry(connection, replaced, outcome, accounts, history=history)
             source_ids = {line.transaction_id for line in entry.lines if line.transaction_id is not None}
             _retire_reviews(connection, source_ids, case.submission.id)
             event_id = entry.id
             after = _audit_snapshot(connection, selected_case, event_id=event_id)
             status = "applied"
         else:
+            before = _audit_snapshot(connection, case)
             after = before
             status = outcome.status
         connection.execute(
@@ -592,17 +605,15 @@ def _input_values(submission: ManualInput) -> dict:
 
 
 def _live_context(
-    connection: sqlite3.Connection, source_ids: set, entry_ids: set, accounts: AccountRegistry,
+    source_ids: set, entry_ids: set, sources: dict, history: list,
 ) -> dict:
     """
     Read complete live events and source facts for a candidate group, including source-free manual events.
     """
     source_ids = set(source_ids)
     entry_ids = set(entry_ids) - {None}
-    sources = {item.transaction_id: item for item in load_transactions(connection)}
-    all_entries = load_journal_entries(connection, accounts)
     entries = [
-        entry for entry in all_entries
+        entry for entry in history
         if entry.id in entry_ids or source_ids & {line.transaction_id for line in entry.lines}
     ]
     if not entry_ids <= {entry.id for entry in entries}:
@@ -623,6 +634,7 @@ def _linked_context(source_ids: set, sources: dict, entries: list) -> dict:
 
 def _check_case(
     connection: sqlite3.Connection, case: ManualCase, accounts: AccountRegistry,
+    *, sources: dict | None = None, history: list | None = None,
 ) -> dict:
     """
     Require the current instruction, complete evidence and unchanged accounting and explicit memory.
@@ -632,7 +644,10 @@ def _check_case(
         raise ValueError("Remembered instructions changed; refresh this manual request before processing")
     if saved is None or _input_values(saved["submission"]) != _input_values(case.submission):
         raise ValueError("The manual case does not match the latest saved instruction")
-    revision = manual_case_revision(connection, case.submission, case.transactions, case.entries, accounts)
+    revision = manual_case_revision(
+        connection, case.submission, case.transactions, case.entries, accounts,
+        sources=sources, history=history,
+    )
     if revision != case.revision:
         raise ValueError("Manual accounting changed after preparation; reload the entry before correcting it")
     if saved["journal_entry_id"] and saved["journal_entry_id"] not in {entry.id for entry in case.entries}:
@@ -655,10 +670,11 @@ def _check_claims(connection: sqlite3.Connection, case: ManualCase) -> None:
     Prevent concurrent manual instructions and bank reviews from spending tokens on competing source groups.
     """
     sources = {item.transaction_id for item in case.transactions}
-    owners = manual_owner_ids(connection)
+    records = load_manual_entries(connection)
+    owners = manual_owner_ids(connection, records=records)
     if any(owners.get(identifier, case.submission.id) != case.submission.id for identifier in sources):
         raise ValueError("An affected transaction belongs to another manual entry. Edit it in Transactions.")
-    for record in load_manual_entries(connection):
+    for record in records:
         if record["manual_id"] == case.submission.id:
             continue
         if record["status"] not in {"pending", "requesting", "needs_review", "failed", "unsupported"}:
@@ -676,8 +692,7 @@ def _check_claims(connection: sqlite3.Connection, case: ManualCase) -> None:
 
 def _check_replacement(
     connection: sqlite3.Connection, case: ManualCase, outcome: ManualOutcome, saved: dict,
-    accounts: AccountRegistry,
-    securities: SecurityRegistry | None = None,
+    accounts: AccountRegistry, securities: SecurityRegistry | None, history: list,
 ) -> list:
     """
     Validate the selected source closure, existing event identity and manual-only accounting boundaries.
@@ -690,9 +705,9 @@ def _check_replacement(
     if entry.date != case.submission.date:
         raise ValueError("A manual event must use its explicitly supplied accounting date")
     if any(line.investment is not None for line in entry.lines) or outcome.event_kind == "investment":
-        _check_investment_result(connection, case, outcome, saved, accounts, securities)
+        _check_investment_result(connection, case, outcome, saved, accounts, securities, history)
     if getattr(outcome, "withdrawal", None) is not None:
-        _check_withdrawal_result(connection, case, outcome, saved, accounts)
+        _check_withdrawal_result(case, outcome, saved, accounts, history)
     selected = {line.transaction_id for line in entry.lines if line.transaction_id is not None}
     candidates = {item.transaction_id for item in case.available_transactions}
     if not set(case.required_sources) <= selected <= candidates:
@@ -729,7 +744,7 @@ def _check_replacement(
 
 def _check_investment_result(
     connection, case: ManualCase, outcome: ManualOutcome, saved: dict,
-    accounts: AccountRegistry, securities: SecurityRegistry | None,
+    accounts: AccountRegistry, securities: SecurityRegistry | None, history: list,
 ) -> None:
     """
     Independently reconcile investment postings to their durable interpretation and exact calculation.
@@ -770,7 +785,7 @@ def _check_investment_result(
         if realised is None:
             raise ValueError("Restore the selected realised-return account before saving this sale")
         expected_entry, expected_calculation = build_security_sale(
-            instruction, load_journal_entries(connection, accounts), accounts, securities,
+            instruction, history, accounts, securities,
             case.submission.date, realised.id, source=source, entry_id=entry.id,
         )
         if calculation != expected_calculation or not investment_postings_match(entry, expected_entry):
@@ -806,8 +821,7 @@ def _check_investment_result(
 
 
 def _check_withdrawal_result(
-    connection: sqlite3.Connection, case: ManualCase, outcome: ManualOutcome, saved: dict,
-    accounts: AccountRegistry,
+    case: ManualCase, outcome: ManualOutcome, saved: dict, accounts: AccountRegistry, history: list,
 ) -> None:
     """
     Recalculate confirmed withdrawal facts inside the same transaction that saves their accounting.
@@ -834,7 +848,7 @@ def _check_withdrawal_result(
         item for item in case.available_transactions if item.transaction_id == instruction.transaction_id
     ), None)
     expected_entry, expected_calculation = build_account_withdrawal(
-        instruction, load_journal_entries(connection, accounts), accounts, case.submission.date,
+        instruction, history, accounts, case.submission.date,
         realised.id, unrealised.id, source=source, entry_id=outcome.entry.id,
     )
     if calculation != expected_calculation or not investment_postings_match(outcome.entry, expected_entry):
@@ -843,11 +857,13 @@ def _check_withdrawal_result(
 
 def _check_plain_investment_receipt(
     connection: sqlite3.Connection, entry, accounts: AccountRegistry, budget: BudgetSettings | None,
+    *, history: list | None = None,
 ) -> None:
     """
     Permit proved brokerage cash transfers while routing uncalculated fund withdrawals to Review.
     """
-    history = load_journal_entries(connection, accounts)
+    if history is None:
+        history = load_journal_entries(connection, accounts)
     if any(
         old.id == entry.id and investment_postings_match(old, entry) and any(
             line.investment is not None and line.investment.units < 0
@@ -880,16 +896,19 @@ def _check_plain_investment_receipt(
             )
 
 
-def _replace_entry(connection: sqlite3.Connection, replaced, outcome: ManualOutcome, accounts) -> None:
+def _replace_entry(
+    connection: sqlite3.Connection, replaced, outcome: ManualOutcome, accounts,
+    *, history: list | None = None,
+) -> None:
     """
     Reuse bank source rows while replacing complete events inside the caller's transaction.
     """
     entry = outcome.entry
     if entry is None:
         raise ValueError("A manual replacement needs a complete entry")
-    validate_investment_change(
-        entry, load_journal_entries(connection, accounts), accounts, replacing=replaced,
-    )
+    if history is None:
+        history = load_journal_entries(connection, accounts)
+    validate_investment_change(entry, history, accounts, replacing=replaced)
     for old in replaced:
         connection.execute(
             "DELETE FROM journal WHERE journal_entry_id = ? AND transaction_id IS NULL", (str(old.id),)
@@ -908,7 +927,9 @@ def _replace_entry(connection: sqlite3.Connection, replaced, outcome: ManualOutc
     _write_entry(connection, entry, accounts)
 
 
-def _selected_case(connection, case: ManualCase, entry, accounts: AccountRegistry) -> ManualCase:
+def _selected_case(
+    connection, case: ManualCase, entry, accounts: AccountRegistry, by_id: dict, history: list,
+) -> ManualCase:
     """
     Validate selected monthly facts without making unrelated results stale when another event is posted.
     """
@@ -918,7 +939,9 @@ def _selected_case(connection, case: ManualCase, entry, accounts: AccountRegistr
     })
     transactions = tuple(row for row in case.available_transactions if row.transaction_id in sources)
     # This compares full source groups and original postings with their current database snapshot.
-    revision = manual_case_revision(connection, case.submission, transactions, entries, accounts)
+    revision = manual_case_revision(
+        connection, case.submission, transactions, entries, accounts, sources=by_id, history=history,
+    )
     return ManualCase(
         submission=case.submission, revision=revision, transactions=transactions, entries=entries,
         required_sources=case.required_sources, catalogue_revision=case.catalogue_revision,
@@ -963,18 +986,17 @@ def _audit_snapshot(
     entries = {str(entry.id) for entry in case.entries}
     if event_id is not None:
         entries.add(str(event_id))
-    cursor = connection.execute("SELECT * FROM journal ORDER BY id")
-    columns = [item[0] for item in cursor.description]
-    rows = [dict(zip(columns, values)) for values in cursor]
-    affected = [row for row in rows if row["transaction_id"] in sources or row["journal_entry_id"] in entries]
+    affected = journal_audit_rows(connection, sources, entries)
     row_ids = {row["id"] for row in affected}
     details = []
-    if connection.execute(
+    if row_ids and connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'journal_account_investments'"
     ).fetchone():
         details = [dict(zip(("journal_row_id", "kind", "cost_basis"), row)) for row in connection.execute(
-            "SELECT journal_row_id, kind, cost_basis FROM journal_account_investments ORDER BY journal_row_id"
-        ) if row[0] in row_ids]
+            "SELECT journal_row_id, kind, cost_basis FROM journal_account_investments "
+            "WHERE journal_row_id IN (SELECT value FROM json_each(?)) ORDER BY journal_row_id",
+            (json.dumps(list(row_ids)),),
+        )]
     return _with_savings(connection, case.submission.id, {
         "submission": case.submission.model_dump(mode="json"),
         "journal": affected,

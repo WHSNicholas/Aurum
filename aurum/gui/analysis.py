@@ -177,7 +177,7 @@ class AnalysisPage(QWidget):
         asset_plot.setContentsMargins(0, 6, 0, 0)
         asset_plot.setSpacing(9)
         assets.addLayout(asset_plot, 2, 1)
-        self.asset = HistoryChart("Account balance history")
+        self.asset = HistoryChart("Account balance history", include_zero=True)
         # Keep the chart's normal height as its minimum when a long category list expands the asset panel.
         self.asset.setMaximumHeight(asset_frame.maximumHeight())
         self.asset.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)

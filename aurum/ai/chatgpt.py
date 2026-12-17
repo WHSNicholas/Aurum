@@ -17,7 +17,7 @@ before using it. Disconnect Aurum in ChatGPT Settings to revoke its permission t
 # Imports
 from base64 import urlsafe_b64encode
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -29,6 +29,7 @@ import re
 import secrets
 import ssl
 import tempfile
+from threading import Lock
 import time
 from typing import Iterator
 from urllib.error import HTTPError, URLError
@@ -102,6 +103,33 @@ class ChatGPTConnection:
         """
         self._state = state
         self._path = path
+        self._client: OpenAI | None = None
+        self._client_lock = Lock()
+        self._closed = False
+
+    def close(self) -> None:
+        """
+        Release the HTTP pool once all request workers have finished, before giving up the credential lock.
+        """
+        with self._client_lock:
+            self._closed = True
+            if self._client is not None:
+                self._client.close()
+                self._client = None
+
+    def _request_client(self) -> OpenAI:
+        """
+        Create one SDK client on first use and let independent batches stream outside the lock.
+        """
+        with self._client_lock:
+            if self._closed:
+                raise ChatGPTError("Open a new ChatGPT connection before processing.")
+            if self._client is None:
+                self._client = OpenAI(
+                    api_key=self._state["access_token"], base_url=API_URL,
+                    organization="", project="", max_retries=0, timeout=90.0,
+                )
+            return self._client
 
     @property
     def model(self) -> str | None:
@@ -134,6 +162,8 @@ class ChatGPTConnection:
         """
         Remember a model identifier selected from list_models() by the calling command.
         """
+        if self.model == slug:
+            return
         self._state["model"] = slug
         _save_state(self._path, self._state)
 
@@ -158,49 +188,46 @@ class ChatGPTConnection:
         usage = {}
         text_parts = []
         refused = False
-        messages: ResponseInputParam = [{"role": "user", "content": json.dumps(payload)}]
+        content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        messages: ResponseInputParam = [{"role": "user", "content": content}]
         text_format: ResponseTextConfigParam = {"format": {
             "type": "json_schema", "name": "aurum_response", "strict": True, "schema": output_schema,
         }}
         try:
-            with OpenAI(
-                api_key=self._state["access_token"], base_url=API_URL,
-                organization="", project="", max_retries=0, timeout=90.0,
-            ) as client:
-                with client.responses.create(
-                    model=model,
-                    instructions=instructions,
-                    input=messages,
-                    text=text_format,
-                    store=False,
-                    stream=True,
-                ) as stream:
-                    stream_open = True
-                    request_id = stream.response.headers.get("x-request-id")
-                    stream_status = stream.response.status_code
-                    for event in stream:
-                        response = getattr(event, "response", None)
-                        reported_usage = _token_usage(
-                            getattr(response, "usage", None) or getattr(event, "usage", None)
+            with self._request_client().responses.create(
+                model=model,
+                instructions=instructions,
+                input=messages,
+                text=text_format,
+                store=False,
+                stream=True,
+            ) as stream:
+                stream_open = True
+                request_id = stream.response.headers.get("x-request-id")
+                stream_status = stream.response.status_code
+                for event in stream:
+                    response = getattr(event, "response", None)
+                    reported_usage = _token_usage(
+                        getattr(response, "usage", None) or getattr(event, "usage", None)
+                    )
+                    if reported_usage:
+                        usage = reported_usage
+                    if event.type == "response.output_text.delta":
+                        text_parts.append(event.delta)
+                    if event.type in {"response.refusal.delta", "response.refusal.done"}:
+                        refused = True
+                    if event.type in {"response.failed", "response.incomplete", "error"}:
+                        failure = getattr(response, "error", None) or event
+                        incomplete = getattr(response, "incomplete_details", None)
+                        code = getattr(failure, "code", None) or getattr(incomplete, "reason", None)
+                        raise ChatGPTError(
+                            "ChatGPT did not complete the response. This request was not retried.",
+                            stage="stream", code=code, error_type=getattr(failure, "type", None),
+                            param=getattr(failure, "param", None), status_code=stream_status,
+                            request_id=request_id, usage=usage,
                         )
-                        if reported_usage:
-                            usage = reported_usage
-                        if event.type == "response.output_text.delta":
-                            text_parts.append(event.delta)
-                        if event.type in {"response.refusal.delta", "response.refusal.done"}:
-                            refused = True
-                        if event.type in {"response.failed", "response.incomplete", "error"}:
-                            failure = getattr(response, "error", None) or event
-                            incomplete = getattr(response, "incomplete_details", None)
-                            code = getattr(failure, "code", None) or getattr(incomplete, "reason", None)
-                            raise ChatGPTError(
-                                "ChatGPT did not complete the response. This request was not retried.",
-                                stage="stream", code=code, error_type=getattr(failure, "type", None),
-                                param=getattr(failure, "param", None), status_code=stream_status,
-                                request_id=request_id, usage=usage,
-                            )
-                        if event.type == "response.completed":
-                            completed = event.response
+                    if event.type == "response.completed":
+                        completed = event.response
         except APIError as error:
             status = getattr(error, "status_code", None)
             body = error.body if isinstance(error.body, dict) else {}
@@ -294,7 +321,8 @@ def connect(
             else:
                 _sign_in(state, state_file, progress=progress, cancelled=cancelled)
         _require_permission(state)
-        yield ChatGPTConnection(state, state_file)
+        with closing(ChatGPTConnection(state, state_file)) as connection:
+            yield connection
 
 
 def connection_status(state_directory: Path | None = None) -> dict:

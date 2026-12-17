@@ -133,6 +133,8 @@ Balance sheet, income, budget and investment PDFs and the Overview snapshot use 
   13px Assets and Liabilities readout below the Net Worth plot. Show exact Analysis amounts with cents and
   ungrouped digits in charts, footers, tooltips and accessible descriptions. Keep compact chart axis labels.
   Cash Flow groups signed Income, Expenses and Savings into one, three, six, twelve or all reporting months.
+  Always include zero on the Account Balances and Cash Flow y-axes. Start at zero unless the visible
+  values include negatives. Keep Net Worth scaled to its visible range.
   Centre the legend below the bars. When inspecting, show the month above the plot and amounts in the legend.
   Give 4W and 12W wider bars. Clip full-width semicircular ends at zero for short bars. Mark the inspected month with a vertical guide
   and the inspected value with a horizontal guide. Match daily x-axis ticks to the horizontal gridlines.
@@ -618,7 +620,9 @@ Balance sheet, income, budget and investment PDFs and the Overview snapshot use 
   handovers as the available history window moves forward. Apply the handover locally so late posting
   dates are not lost to a short lookback. Explain documented API errors using local wording and allowlisted
   codes/field names; never echo remote messages or credentials. Follow same-origin pagination, split
-  truncated windows and reject incomplete responses. Commit complete accounts atomically, with
+  truncated windows and reject incomplete responses. Reuse connections within one sync and fetch at
+  most two accounts at once, sharing request limits and server retry delays. Keep SQLite writes on
+  the coordinating thread. Commit complete accounts atomically in mapping order, with
   stale configuration checks and cooperative cancellation. Do not change earlier successful imports
   when another account fails. Reconnection requires explicit mapping and reconciliation.
   An enabled connection always runs one startup sync after the first workspace display. Retire automatic-sync
@@ -649,6 +653,11 @@ Balance sheet, income, budget and investment PDFs and the Overview snapshot use 
 - Load the categorisation/manual skills explicitly from `.agents/skills/` and version their contents.
   Send batches of at most 20, compact account catalogues and relevant guidance. Redact bank identifiers,
   treat descriptions as data and validate response coverage, account choices and completed responses.
+  Share one lazy ChatGPT connection and model selection across each Process run. Only independent bank
+  categorisation batches may run concurrently, at most two at a time. Keep reservations and writes on
+  the coordinating thread. Finish in-flight responses in input order after Stop or a request failure
+  before ending bank categorisation. Recheck the live ledger under each batch's write lock and include
+  earlier postings from that batch in validation.
 - Initial AI selects existing income/expense accounts only for clear purposes. Refunds, principal, splits
   and uncertainty need review; Other Income/Expense must not hide uncertainty. Human choices are authoritative.
 - Reserve requests before inference. Skip completed work and unchanged answers. Process month includes

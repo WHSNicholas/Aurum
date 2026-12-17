@@ -12,13 +12,16 @@ authoritative; a historical question never sends a posted transaction back throu
 
 # %% 0. Preamble ---------------------------------------------------------------------------------------------
 # Imports
+from bisect import insort
 import json
 import sqlite3
 from uuid import UUID
 
 # Aurum imports
 from aurum.ai.categorisation import Decision
-from aurum.database.journal import _check_journal_sources, _ensure_source_row, _write_entry
+from aurum.database.journal import (
+    _check_journal_sources, _ensure_source_row, _write_entry, load_journal_entries,
+)
 from aurum.finance.accounts import AccountRegistry, AccountType
 from aurum.finance.budget import BudgetSettings, project_budget_entry
 from aurum.finance.journal import JournalEntry
@@ -130,12 +133,17 @@ def save_categorisation_batch(
                 _check_classification_entry(
                     connection, decision, entries[decision.transaction_id], accounts, budget=budget,
                 )
+        # The write lock keeps this history current for the batch. Include each new event in later checks.
+        history = load_journal_entries(connection, accounts) if entries else []
         for decision in decisions:
             if decision.status == "classified":
-                _write_entry(connection, entries[decision.transaction_id], accounts)
+                entry = entries[decision.transaction_id]
+                _write_entry(connection, entry, accounts, history=history)
+                insort(history, entry, key=lambda item: (item.date, item.id))
                 _write_record(connection, decision)
             else:
                 _write_decisions(connection, [decision], accounts)
+
 
 def reserve_decisions(
     connection: sqlite3.Connection,

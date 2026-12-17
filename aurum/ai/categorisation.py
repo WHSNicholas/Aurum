@@ -210,8 +210,9 @@ def classify_batch(
             for row_id, row in rows.items()
         ],
     }
+    rule = payload["budget_policy"].pop("rule")
     response, usage = client.request(
-        instructions=skill.instructions + "\n\n" + budget_policy(budget)["rule"],
+        instructions=skill.instructions + "\n\n" + rule,
         payload=payload, output_schema=_response_schema(rows, categories),
     )
     try:

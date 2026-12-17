@@ -66,9 +66,21 @@ CREATE TABLE IF NOT EXISTS bank_feed_conflicts (
 
 
 # %% 1. Saved Feed State -------------------------------------------------------------------------------------
-def feed_snapshot(connection: sqlite3.Connection) -> dict:
+def feed_revision(connection: sqlite3.Connection) -> str:
+    """
+    Check connection changes under the caller's lock without decoding historical bank observations.
+    """
+    if not _has_tables(connection):
+        return ""
+    row = connection.execute("SELECT revision FROM bank_feed_settings WHERE id = 1").fetchone()
+    return row[0] if row else ""
+
+
+def feed_snapshot(connection: sqlite3.Connection, *, include_evidence: bool = True) -> dict:
     """
     Read feed settings and evidence without creating missing tables or exposing credentials.
+
+    Connection checks that need only mappings and settings can skip provenance and conflict details.
     """
     result = {
         "configured": False, "auto_sync": False, "revision": "", "mappings": [],
@@ -90,6 +102,13 @@ def feed_snapshot(connection: sqlite3.Connection) -> dict:
             "SELECT " + ", ".join(columns) + " FROM bank_feed_accounts ORDER BY rowid"
         )
     ]
+    successful = [
+        item["last_success"] for item in result["mappings"] if item["enabled"] and item["last_success"]
+    ]
+    enabled_count = sum(bool(item["enabled"]) for item in result["mappings"])
+    result["last_success"] = min(successful) if successful and len(successful) == enabled_count else None
+    if not include_evidence:
+        return result
     mappings = {item["external_account_id"]: item for item in result["mappings"]}
     for external_id, transaction_id, raw, accepted in connection.execute(
         "SELECT external_account_id, transaction_id, payload, accepted_payload FROM bank_feed_transactions"
@@ -135,11 +154,6 @@ def feed_snapshot(connection: sqlite3.Connection) -> dict:
             "date": booking_date, "review_date": review_date, "description": payload["description"],
             "amount": str(Decimal(payload["amount"]["amount"]) / 100),
         })
-    successful = [
-        item["last_success"] for item in result["mappings"] if item["enabled"] and item["last_success"]
-    ]
-    enabled_count = sum(bool(item["enabled"]) for item in result["mappings"])
-    result["last_success"] = min(successful) if successful and len(successful) == enabled_count else None
     return result
 
 
@@ -203,7 +217,7 @@ def set_auto_sync(connection: sqlite3.Connection, enabled: bool, expected_revisi
     _begin(connection)
     with connection:
         _require_revision(connection, expected_revision)
-        if not feed_snapshot(connection)["configured"]:
+        if not feed_snapshot(connection, include_evidence=False)["configured"]:
             raise ValueError("Connect Redbark before enabling automatic syncing.")
         connection.execute(
             "UPDATE bank_feed_settings SET auto_sync = ?, revision = ? WHERE id = 1",
@@ -264,7 +278,9 @@ def classify_feed_records(connection: sqlite3.Connection, mapping: dict, records
                 payload = _with_extended_description(payload, pending)
             if pending and not _fact_differences(accepted, pending):
                 accepted = _with_extended_description(accepted, pending)
-            kind = "changed" if _fact_differences(accepted, payload) else "existing"
+            # Identical validated observations need no conversion to human-readable comparison fields.
+            changed = accepted != payload and _fact_differences(accepted, payload)
+            kind = "changed" if changed else "existing"
             outcome = {"kind": kind, "payload": payload, "candidates": [linked_id]}
             if kind == "existing" and not _extended(accepted) and _extended(payload):
                 outcome["enriched"] = _with_extended_description(accepted, payload)
@@ -302,6 +318,11 @@ def apply_feed_records(
             "DELETE FROM bank_feed_conflicts WHERE external_account_id = ? AND external_transaction_id = ?",
             (account, key),
         )
+    # Clear only warnings that actually exist, including old duplicate warnings without a feed link.
+    conflicts = {row[0] for row in connection.execute(
+        "SELECT external_transaction_id FROM bank_feed_conflicts WHERE external_account_id = ?",
+        (account,),
+    )}
     counts = {"new_count": 0, "existing_count": 0, "conflict_count": 0, "ignored_count": 0}
     for outcome in classify_feed_records(connection, mapping, records):
         kind, payload = outcome["kind"], outcome["payload"]
@@ -319,8 +340,7 @@ def apply_feed_records(
             counts["existing_count"] += 1
         else:
             counts["ignored_count"] += 1
-        if kind in {"new", "existing"}:
-            # Successful imports also clear warnings retained from the former similarity check.
+        if kind in {"new", "existing"} and payload["id"] in conflicts:
             connection.execute(
                 "DELETE FROM bank_feed_conflicts WHERE external_account_id = ? "
                 "AND external_transaction_id = ?", (mapping["external_account_id"], payload["id"]),
@@ -465,7 +485,7 @@ def _require_revision(connection: sqlite3.Connection, expected: str) -> None:
     """
     Reject settings changed since the user's connection form was opened.
     """
-    if feed_snapshot(connection)["revision"] != expected:
+    if feed_revision(connection) != expected:
         raise ValueError("Bank connection settings changed. Refresh and check the account links again.")
 
 
@@ -499,13 +519,13 @@ def _link_transaction(
     """
     Bind one provider identity to its permanent source and retain the first observed facts.
     """
+    evidence = _json(payload)
     connection.execute(
         "INSERT INTO bank_feed_transactions "
         "(external_account_id, external_transaction_id, transaction_id, payload, "
         "accepted_payload, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)",
-        (mapping["external_account_id"], payload["id"], transaction_id,
-         _json(payload), _json(payload), _now()),
+        (mapping["external_account_id"], payload["id"], transaction_id, evidence, evidence, _now()),
     )
 
 

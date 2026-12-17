@@ -246,8 +246,9 @@ def manual_batch(
             key: format(value, ".2f") for key, value in investment_cash[item["case_ref"]].items()
         }
     skill = skill or load_manual_skill()
+    rule = payload["budget_policy"].pop("rule")
     response, usage = client.request(
-        instructions=skill.instructions + "\n\n" + budget_policy(budget)["rule"], payload=payload,
+        instructions=skill.instructions + "\n\n" + rule, payload=payload,
         output_schema=_response_schema(references, sources, accounts, securities, budget),
     )
     records = _read_response(response, references, usage)

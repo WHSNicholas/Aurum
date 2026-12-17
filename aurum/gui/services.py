@@ -12,7 +12,7 @@ generate reports; no operation shells out to a command or derives its result fro
 
 # %% 0. Preamble ---------------------------------------------------------------------------------------------
 # Imports
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import asdict
 from decimal import Decimal
 from datetime import date
@@ -46,7 +46,7 @@ from aurum.workflows.security_validation import validate_security_symbols
 from aurum.workflows.editing import EditorRead, apply_journal_edit, editor_snapshot, load_journal_edit
 from aurum.workflows.opening import load_bank_openings, save_bank_opening
 from aurum.workflows.journal import (
-    DEFAULT_MODEL, JournalRead, journal_snapshot, learn_from_reviews, process_journal,
+    DEFAULT_MODEL, JournalRead, journal_client, journal_snapshot, learn_from_reviews, process_journal,
 )
 from aurum.workflows.market_history import update_market_history
 from aurum.workflows.reports import (
@@ -631,7 +631,7 @@ class WorkspaceService:
         """
         from aurum.banking.credentials import bank_connection_lock, delete_key, get_key, save_key
         from aurum.banking.redbark import RedbarkCancelled, RedbarkClient
-        from aurum.database.bank_feeds import feed_snapshot
+        from aurum.database.bank_feeds import feed_revision, feed_snapshot
         from aurum.workflows.bank_feeds import (
             disconnect_feed, preview_connection, resolve_feed_conflict, save_connection, sync_bank_feeds,
         )
@@ -655,14 +655,14 @@ class WorkspaceService:
             key = str(payload.get("api_key") or "").strip() or get_key(self.root)
             if not key:
                 raise ValueError("Enter your Redbark API key to check the connection.")
-            client = RedbarkClient(key, cancel=cancelled, progress=progress)
-            client.check_connection()
-            if cancelled():
-                raise RedbarkCancelled("Connection check stopped. No transactions were imported.")
-            if payload.get("setup") is False:
-                self._bank_sync_error = ""
-                return {"message": "Redbark connection checked.", "data": {"checked": True}}
-            discovered = client.list_accounts()
+            with RedbarkClient(key, cancel=cancelled, progress=progress) as client:
+                client.check_connection()
+                if cancelled():
+                    raise RedbarkCancelled("Connection check stopped. No transactions were imported.")
+                if payload.get("setup") is False:
+                    self._bank_sync_error = ""
+                    return {"message": "Redbark connection checked.", "data": {"checked": True}}
+                discovered = client.list_accounts()
             if cancelled():
                 raise RedbarkCancelled("Connection check stopped. No transactions were imported.")
             with closing(self._connection(read_only=True)) as connection:
@@ -670,7 +670,7 @@ class WorkspaceService:
                     "SELECT account_id, MAX(date) FROM transactions "
                     "WHERE source_file NOT LIKE 'redbark:%' GROUP BY account_id"
                 ))
-                saved = feed_snapshot(connection)
+                saved = feed_snapshot(connection, include_evidence=False)
             token = str(uuid4())
             self._bank_connections[token] = {
                 "key": key, "accounts": discovered, "configuration": configuration,
@@ -698,9 +698,11 @@ class WorkspaceService:
             session = self._bank_connections.get(payload.get("connection_token"))
             if session is None or session["configuration"] != configuration:
                 raise ValueError("Account settings changed or the connection expired. Check the connection again.")
-            client = RedbarkClient(session["key"], cancel=cancelled, progress=progress)
-            with closing(self._connection(read_only=True)) as connection:
-                if feed_snapshot(connection)["revision"] != session["feed_revision"]:
+            with (
+                RedbarkClient(session["key"], cancel=cancelled, progress=progress) as client,
+                closing(self._connection(read_only=True)) as connection,
+            ):
+                if feed_revision(connection) != session["feed_revision"]:
                     raise ValueError("Bank connection settings changed. Check the connection again.")
                 preview = preview_connection(
                     connection, accounts, client, payload.get("mappings", []),
@@ -739,8 +741,10 @@ class WorkspaceService:
                 self._bank_sync_error = str(error)
                 raise
             self._bank_sync_error = ""
-            client = RedbarkClient(key, cancel=cancelled, progress=progress)
-            with closing(self._connection()) as connection:
+            with (
+                RedbarkClient(key, cancel=cancelled, progress=progress) as client,
+                closing(self._connection()) as connection,
+            ):
                 result = sync_bank_feeds(
                     connection, accounts, client, cancelled=cancelled, progress=progress,
                     verify_configuration=verify_configuration,
@@ -755,7 +759,7 @@ class WorkspaceService:
             return {"message": message, "data": result}
         with closing(self._connection()) as connection:
             if action == "redbark_disconnect":
-                if feed_snapshot(connection)["revision"] != payload["revision"]:
+                if feed_revision(connection) != payload["revision"]:
                     raise ValueError("Bank connection settings changed. Refresh before disconnecting.")
                 previous = get_key(self.root)
                 if cancelled():
@@ -818,33 +822,39 @@ class WorkspaceService:
         client_factory = partial(
             connect, state_directory=self.data / "ai", progress=progress, cancelled=cancelled,
         )
-        counts = process_journal(
-            connection, accounts, model=model, retry_errors=True,
-            securities=securities, budget=budget, client_factory=client_factory, progress=progress,
-            period=resolve_period([], month=month), cancelled=cancelled,
-            report_settings=load_report_settings(self.config / "reports.yaml", accounts),
-        )
-        warnings = []
-        guidance_counts_complete = True
-        counts.setdefault("guidance_assessed", 0)
-        if not counts.get("stopped") and not cancelled():
-            try:
-                learning = learn_from_reviews(
-                    connection, accounts, model=model, retry_errors=True,
-                    guidance_path=self.data / "ai" / "categorisation_guidelines.md",
-                    client_factory=client_factory, progress=progress, cancelled=cancelled, budget=budget,
-                )
-            except Exception as error:
-                from aurum.gui.background import error_message
-                guidance_counts_complete = False
-                warnings.append(
-                    "Accounting is saved. Guidance learning or its export could not finish: "
-                    + error_message(error)
-                )
-            else:
-                for key in ("requests", "input_tokens", "output_tokens", "total_tokens", "guidance_assessed"):
-                    counts[key] = counts.get(key, 0) + learning.get(key, 0)
-                counts["stopped"] = int(bool(counts.get("stopped") or learning.get("stopped")))
+        with ExitStack() as stack:
+            get_client = journal_client(stack, client_factory, model, progress)
+            counts = process_journal(
+                connection, accounts, model=model, retry_errors=True,
+                securities=securities, budget=budget, client_provider=get_client, progress=progress,
+                period=resolve_period([], month=month), cancelled=cancelled,
+                report_settings=load_report_settings(self.config / "reports.yaml", accounts),
+            )
+            warnings = []
+            guidance_counts_complete = True
+            counts.setdefault("guidance_assessed", 0)
+            assess_guidance = not counts.get("stopped") and not cancelled()
+            if assess_guidance:
+                try:
+                    learning = learn_from_reviews(
+                        connection, accounts, model=model, retry_errors=True,
+                        guidance_path=self.data / "ai" / "categorisation_guidelines.md",
+                        client_provider=get_client, progress=progress, cancelled=cancelled, budget=budget,
+                    )
+                except Exception as error:
+                    from aurum.gui.background import error_message
+                    guidance_counts_complete = False
+                    warnings.append(
+                        "Accounting is saved. Guidance learning or its export could not finish: "
+                        + error_message(error)
+                    )
+                else:
+                    for key in (
+                        "requests", "input_tokens", "output_tokens", "total_tokens", "guidance_assessed",
+                    ):
+                        counts[key] = counts.get(key, 0) + learning.get(key, 0)
+                    counts["stopped"] = int(bool(counts.get("stopped") or learning.get("stopped")))
+        if assess_guidance:
             try:
                 states = {
                     item["review_action_id"]: item["status"] for item in load_guidance_assessments(connection)

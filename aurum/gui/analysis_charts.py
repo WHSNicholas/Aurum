@@ -45,12 +45,15 @@ class HistoryChart(QWidget):
     step = Signal(int)
     clear = Signal()
 
-    def __init__(self, title: str, *, cash: bool = False, background_role: str = "content") -> None:
+    def __init__(
+        self, title: str, *, cash: bool = False, include_zero: bool = False, background_role: str = "content",
+    ) -> None:
         """
         Reserve a taller plot for financial position and a common signed scale for cash measures.
         """
         super().__init__()
         self.cash = cash
+        self._include_zero = cash or include_zero
         self._background_role = background_role
         self.dates = ()
         self.traces = ()
@@ -96,9 +99,7 @@ class HistoryChart(QWidget):
         self.provisional = tuple(i for i, holdings in enumerate(provisional) if holdings)
         self._line_path = None
         values = [float(v) for trace in traces for v in trace.values]
-        if self.cash:
-            values.append(0.0)
-        self._ticks = _axis_ticks(values)
+        self._ticks = _axis_ticks(values, include_zero=self._include_zero)
         self._tick_labels = _axis_labels(self._ticks)
         metrics = QFontMetrics(_font(10, money=True), self)
         self.axis_label_width = max(metrics.horizontalAdvance(text) for text in self._tick_labels)
@@ -530,13 +531,17 @@ def money(value: Decimal, *, signed: bool = False) -> str:
     return f"{sign}${abs(value):.2f}"
 
 
-def _axis_ticks(values: list[float]) -> tuple[float, ...]:
+def _axis_ticks(values: list[float], *, include_zero: bool = False) -> tuple[float, ...]:
     """
-    Choose a small set of round tick amounts that includes every visible value.
+    Cover all visible values with round ticks, keeping zero on the scale when requested.
     """
     if not values:
         return 0.0, 1.0
     low, high = min(values), max(values)
+    if include_zero:
+        low, high = min(low, 0.0), max(high, 0.0)
+        if low == high:
+            return 0.0, 1.0
     if low == high:
         pad = max(1, abs(low) * .05)
         low -= pad

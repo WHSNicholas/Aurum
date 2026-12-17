@@ -72,8 +72,8 @@ def prepare_reviews(
     """
     Build complete review cases from saved answers and their current accounting context.
 
-    Refresh supplies the full read transaction, including evidence outside the visible month. Processing
-    reads current accounting again when checking saved answers and assembling each case.
+    Refresh and Process each supply their own read transaction, including evidence outside the visible
+    month. Reservation and application recheck each case against current accounting.
     """
     session = ReviewSession()
     if snapshot is None:
