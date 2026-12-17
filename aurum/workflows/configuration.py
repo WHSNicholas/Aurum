@@ -31,13 +31,13 @@ from ruamel.yaml.error import YAMLError
 
 # Aurum imports
 from aurum.database.database import open_database
-from aurum.finance.accounts import Account, AccountRegistry
+from aurum.finance.accounts import Account, AccountRegistry, load_accounts
 from aurum.finance.budget import (
     BudgetSettings, _validate_settings as validate_budget_settings, normalise_budget_data,
 )
 from aurum.finance.dates import reporting_month
 from aurum.finance.reports import ReportSettings, _validate_settings as validate_report_settings
-from aurum.finance.securities import Security, SecurityRegistry
+from aurum.finance.securities import Security, SecurityRegistry, load_securities
 
 CONFIGURATION_MODELS = {
     "accounts": list[Account], "securities": list[Security],
@@ -56,6 +56,40 @@ class ConfigurationDocument:
     kind: str
     data: Any
     originals: dict[str, bytes | None]
+
+
+@dataclass(frozen=True)
+class WorkspaceModels:
+    """
+    Retain validated read-only models with the exact file contents that determine them.
+    """
+
+    accounts: AccountRegistry
+    securities: SecurityRegistry
+    budget: BudgetSettings
+    originals: dict[str, bytes | None] | None
+
+
+def load_workspace_models(workspace: Path, previous: WorkspaceModels | None = None) -> WorkspaceModels:
+    """
+    Reuse immutable definitions only while every configuration file is byte-for-byte unchanged.
+
+    Legacy plans can infer investment roles from posted trades. Always recompute those plans, even
+    when the YAML has not changed. Editable forms and saves use their own fresh documents.
+    """
+    originals = _read_originals(workspace)
+    if previous is not None and previous.originals == originals:
+        return previous
+    accounts = load_accounts(workspace / "config/accounts.yaml", initialise_ids=False)
+    securities = load_securities(workspace / "config/securities.yaml", initialise_ids=False)
+    definitions = _definitions(originals)
+    if not isinstance(definitions["budget"], dict):
+        raise ValueError("Budget configuration must contain a dict.")
+    budget = BudgetSettings.model_validate(_normalised_budget(definitions, accounts, workspace))
+    validate_budget_settings(budget, accounts)
+    _check_originals(workspace, originals)
+    reusable = "investment_accounts" in definitions["budget"] and None not in originals.values()
+    return WorkspaceModels(accounts, securities, budget, originals if reusable else None)
 
 
 def read_configuration(workspace: Path, kind: str) -> ConfigurationDocument:

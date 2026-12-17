@@ -11,7 +11,6 @@ only the selected method: instructions wait for processing, while validated jour
 
 # %% 0. Preamble ---------------------------------------------------------------------------------------------
 # Imports
-from copy import deepcopy
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
@@ -41,7 +40,8 @@ class ManualEditor(QDialog):
         Build the two draft views from one saved manual identity and fresh accounting context.
         """
         super().__init__(parent)
-        self.context = deepcopy(context)
+        # Both editing modes read the same evidence and keep separate mutable drafts.
+        self.context = context.copy()
         self._busy = False
         self._saved = False
         self._pending_sources = None
@@ -195,7 +195,7 @@ class ManualEditor(QDialog):
         """
         pending_sources = self._pending_sources
         self._pending_sources = None
-        self.context = deepcopy(context)
+        self.context = context.copy()
         if context.get("reload_instruction"):
             previous = self.instruction_scroll.takeWidget()
             self.instruction = InstructionForm(

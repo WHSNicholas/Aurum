@@ -84,8 +84,8 @@ class MainWindow(QMainWindow):
         self.editor = None
         self._last_message = "Workspace ready."
         self._startup_sync_pending = True
-        self._analysis_pending = False
-        self._analysis_has_securities = False
+        self._analysis_pending = None
+        self._analysis_holdings = None
         self._analysis_price_start = None
         try:
             self.month = self.service.default_month()
@@ -308,13 +308,14 @@ class MainWindow(QMainWindow):
         if self.job is not None:
             return
         month = self.month
-        self._analysis_pending = False
-        self._analysis_has_securities = False
+        self._analysis_pending = None
+        self._analysis_holdings = None
         self._analysis_price_start = None
         include_history = self._all_activity and isinstance(self.stack.currentWidget(), ActivityPage)
+        include_analysis = self.stack.currentWidget() is self.pages["Analysis"]
         self._refreshing_history = include_history
         self._start("refresh", lambda progress, cancelled: self.service.snapshot(
-            month, include_activity=include_history, cancelled=cancelled,
+            month, include_activity=include_history, include_analysis=include_analysis, cancelled=cancelled,
         ))
 
     def _load_analysis_if_needed(self) -> None:
@@ -325,23 +326,24 @@ class MainWindow(QMainWindow):
         if self.job is not None or self._closing or self.stack.currentWidget() is not page:
             return
         month = self.month
-        if self._analysis_pending:
-            self._analysis_pending = False
+        if self._analysis_pending is not None:
+            payload, self._analysis_pending = self._analysis_pending, None
             if page.history is None:
                 page.set_loading()
             self._start("load_analysis", lambda progress, cancelled: self.service.run(
-                "load_analysis", {}, month, progress, cancelled,
+                "load_analysis", payload, month, progress, cancelled,
             ))
             return
-        if not self._analysis_has_securities or page.history is None or page.history.month != month:
+        if not self._analysis_holdings or page.history is None or page.history.month != month:
             return
         bounds = page.history.daily_bounds(page.HORIZONS[page.ranges.currentIndex()])
         if not bounds or (self._analysis_price_start is not None and self._analysis_price_start <= bounds[0]):
             return
         start, _ = bounds
         self._analysis_price_start = start
+        request = {"start": start, "holdings": self._analysis_holdings}
         self._start("update_analysis_prices", lambda progress, cancelled: self.service.run(
-            "update_analysis_prices", {"start": start}, month, progress, cancelled,
+            "update_analysis_prices", request, month, progress, cancelled,
         ))
 
     def _activity_scope_changed(self, index: int) -> None:
@@ -899,7 +901,11 @@ class MainWindow(QMainWindow):
                 self.snapshot = result
                 self._activity_history = None
                 ready = bool(result.get("ready") and not result.get("error"))
-                self._analysis_pending = ready
+                inputs = result.pop("analysis_inputs", None)
+                if ready:
+                    # Only the visible chart consumes this refresh's ledger. Later visits load afresh.
+                    visible = self.stack.currentWidget() is self.pages["Analysis"]
+                    self._analysis_pending = {"inputs": inputs} if visible else {}
                 history_error = result.pop("activity_error", "")
                 if "activity" in result:
                     activity = result.pop("activity")
@@ -948,7 +954,7 @@ class MainWindow(QMainWindow):
                 page = self.pages["Analysis"]
                 if "analysis" in result and result.get("month") == self.month:
                     history = result["analysis"]
-                    self._analysis_has_securities = result["has_securities"]
+                    self._analysis_holdings = result["holdings"]
                     page.set_history(history)
                     if action == "update_analysis_prices" and history.daily:
                         latest = history.daily[-1]

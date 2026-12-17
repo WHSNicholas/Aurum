@@ -69,7 +69,7 @@ def review_display_versions(
     answer payloads retain the individual live checks' exact fingerprints. Saving still validates fresh
     accounting and answers inside its own write transaction; these display versions never authorise a save.
     """
-    wanted = {UUID(str(identifier)) for identifier in transaction_ids}
+    wanted = {key if isinstance(key, UUID) else UUID(str(key)) for key in transaction_ids}
     if not wanted:
         return {}
     if sources is None:
@@ -91,15 +91,24 @@ def review_display_versions(
         identifier = UUID(identifier)
         if identifier in wanted:
             answers[identifier] = (action_id, payload)
+    if not wanted <= sources.keys():
+        raise ValueError("A review references an unknown source transaction")
+    unanswered = _digest({"answer": None, "cleared": False})
     result = {}
     for identifier in wanted:
+        # The index already contains every affected event. Include all other bank lines on those
+        # events in the same canonical context as a live revision check.
+        group = by_source.get(identifier, ())
+        linked = {
+            line.transaction_id for entry in group for line in entry.lines if line.transaction_id is not None
+        }
+        records = [sources[key] for key in linked] if group else [sources[identifier]]
+        answer = answers.get(identifier)
+        cleared = baselines.get(identifier, {}).get("human_review_cleared", False)
         result[identifier] = {
-            "context_revision": review_revision(
-                connection, [identifier], accounts, sources=sources, entries=by_source.get(identifier, []),
-            ),
-            "answer_token": _digest({
-                "answer": answers.get(identifier),
-                "cleared": baselines.get(identifier, {}).get("human_review_cleared", False),
+            "context_revision": _digest(_context(records, group)),
+            "answer_token": unanswered if answer is None and cleared is False else _digest({
+                "answer": answer, "cleared": cleared,
             }),
         }
     return result

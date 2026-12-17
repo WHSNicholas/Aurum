@@ -1009,6 +1009,8 @@ class ReportsPage(QWidget):
             self._view = candidate
             self._file_notice = str(snapshot.get("report_view_notice") or "")
         elif ("report_view" in snapshot or changed) and not self._failure_notice:
+            if self._view is not None:
+                self.viewer.clear()
             self._view = None
             self._file_notice = str(snapshot.get("report_view_notice") or "")
         self._show_report()

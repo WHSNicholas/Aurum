@@ -220,9 +220,10 @@ class CatalogueForm(QWidget):
             self.list_widget.addItem(header)
             for index in indices:
                 record = self.records[index]
-                item = QListWidgetItem(self._label(record))
+                label = self._label(record)
+                item = QListWidgetItem(label)
                 item.setData(Qt.ItemDataRole.UserRole, index)
-                item.setToolTip(self._label(record))
+                item.setToolTip(label)
                 self.list_widget.addItem(item)
                 if index == selected:
                     selected_row = self.list_widget.count() - 1
@@ -266,8 +267,8 @@ class CatalogueForm(QWidget):
             self.editor = AccountEditor(
                 record, self._fixed.get(record.get("key")),
                 opening_drafts=self.choices.get("bank_opening_drafts"),
+                budget_context=self._budget_context,
             )
-            self.editor.set_budget_context(self._budget_context)
             self.editor.budget_changed.connect(self.budget_changed.emit)
         else:
             self.editor = SecurityEditor(record)
@@ -326,7 +327,15 @@ class CatalogueForm(QWidget):
         before = self.records[self._active_index].get(self.type_field)
         self._store_active()
         record = self.records[self._active_index]
-        self._rebuild_list(self._active_index, reveal=before != record.get(self.type_field))
+        regroup = before != record.get(self.type_field)
+        item = self.list_widget.currentItem()
+        if regroup or item is None or item.data(Qt.ItemDataRole.UserRole) != self._active_index:
+            self._rebuild_list(self._active_index, reveal=regroup)
+        else:
+            label = self._label(record)
+            if item.text() != label:
+                item.setText(label)
+                item.setToolTip(label)
         self.changed.emit()
 
     def _add(self) -> None:
@@ -377,6 +386,12 @@ class AccountsForm(CatalogueForm):
         """
         Read the shared budget draft without rebuilding account fields or emitting an edit.
         """
+        # Mapping equality ignores category order, which determines the repayment dropdown order.
+        current = self._budget_context
+        if data == current and (
+            tuple((data or {}).get("categories", {})) == tuple((current or {}).get("categories", {}))
+        ):
+            return
         self._budget_context = deepcopy(data)
         if self.editor is not None:
             self.editor.set_budget_context(self._budget_context)
@@ -428,6 +443,7 @@ class AccountEditor(QWidget):
 
     def __init__(
         self, record: dict, fixed_name: str | None = None, parent=None, *, opening_drafts=None,
+        budget_context: dict | None = None,
     ) -> None:
         """
         Present bank identifiers and the optional closing date directly, preserving their exact input.
@@ -435,7 +451,7 @@ class AccountEditor(QWidget):
         super().__init__(parent)
         self.original = deepcopy(record)
         self.fixed_name = fixed_name
-        self._budget_context = None
+        self._budget_context = deepcopy(budget_context)
         self._budget_mode = "role"
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 12, 8)
@@ -500,7 +516,7 @@ class AccountEditor(QWidget):
             field.textChanged.connect(self.changed)
         self.account_type.currentIndexChanged.connect(self.changed)
         self.notes.textChanged.connect(self.changed)
-        self.name.textChanged.connect(self._refresh_budget_row)
+        self.name.textChanged.connect(self._update_budget_name)
         self.account_type.currentIndexChanged.connect(self._refresh_budget_row)
         self._refresh_budget_row()
         layout.addStretch(1)
@@ -552,7 +568,7 @@ class AccountEditor(QWidget):
         self._budget_mode = "liability" if kind == "liability" else "role"
         label = "Expense category" if self._budget_mode == "liability" else "Asset account type"
         self.budget_label.setText(label)
-        self.budget_choice.setAccessibleName(label + " for " + (self.name.text() or "new account"))
+        self._update_budget_name()
         options = [(None, "Choose expense category" if kind == "liability" else "None")]
         if kind == "liability":
             options.extend((category_key, category.get("name", category_key))
@@ -596,6 +612,13 @@ class AccountEditor(QWidget):
             "transfers to and from Cash accounts count as investing and investment returns. "
             "These choices do not change its accounting type or bank details."
         )
+
+    def _update_budget_name(self) -> None:
+        """
+        Follow name edits in the accessible label without rebuilding the choices.
+        """
+        name = self.name.text() or "new account"
+        self.budget_choice.setAccessibleName(f"{self.budget_label.text()} for {name}")
 
     def _choose_budget(self, _index: int) -> None:
         """

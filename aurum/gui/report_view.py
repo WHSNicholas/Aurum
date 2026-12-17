@@ -23,7 +23,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QScrollArea, QSizePolicy,
-    QStyledItemDelegate, QTableWidget, QTableWidgetItem,
+    QStackedLayout, QStyledItemDelegate, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
@@ -51,7 +51,6 @@ class ReportView(QWidget):
         self.setObjectName("nativeReportView")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self.setProperty("aurumReportTheme", True)
-        self._selection = -1
         self._signature = None
         self._positions = {}
         self._colours = {}
@@ -59,43 +58,62 @@ class ReportView(QWidget):
         layout = QVBoxLayout(self)
         # Keep the scrolling viewport and its scrollbar inside the curved report background.
         layout.setContentsMargins(6, 6, 6, 6)
-        self.scroll = QScrollArea()
-        self.scroll.setObjectName("nativeReportScroll")
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        layout.addWidget(self.scroll)
+        self._views = QStackedLayout()
+        layout.addLayout(self._views)
+        for _ in range(4):
+            scroll = QScrollArea()
+            scroll.setObjectName("nativeReportScroll")
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self._views.addWidget(scroll)
+
+    @property
+    def scroll(self) -> QScrollArea:
+        """
+        Return the current report's independent reading surface.
+        """
+        return self._views.currentWidget()
 
     def clear(self) -> None:
         """
-        Forget the previous month's presentation and scroll positions without affecting saved files.
+        Release every previously visited report when its saved figures or presentation change.
         """
         self._signature = None
-        self._selection = -1
         self._positions.clear()
-        old = self.scroll.takeWidget()
-        if old is not None:
-            old.deleteLater()
         self._canvas = None
+        for index in range(self._views.count()):
+            old = self._views.widget(index).takeWidget()
+            if old is not None:
+                old.deleteLater()
 
     def set_report(self, reports: Reports, settings: ReportSettings, index: int) -> None:
         """
-        Display one generated result, preserving each report's reading position across selection changes.
+        Build each report on first use and retain its scroll position for this generated result only.
         """
-        if not 0 <= index <= 3:
+        if not 0 <= index < self._views.count():
             raise ValueError("Choose one of the four financial reports")
-        signature = (reports.model_dump_json(), settings.model_dump_json(), index)
-        if signature == self._signature:
+        signature = (reports.model_dump_json(), settings.model_dump_json())
+        if signature != self._signature:
+            # A palette change replaces widgets, but the reader is still inspecting the same figures.
+            positions = {}
+            if self._signature and self._signature[0] == signature[0]:
+                positions.update(self._positions)
+                for tab in range(self._views.count()):
+                    view = self._views.widget(tab)
+                    if view.widget() is not None:
+                        positions[tab] = view.verticalScrollBar().value()
+            self.clear()
+            self._positions = positions
+            self._signature = signature
+            colours = _native_report_colours(settings)
+            if self._colours != colours:
+                self._colours = colours
+                self._style_surface()
+        self._views.setCurrentIndex(index)
+        self._canvas = self.scroll.widget()
+        if self._canvas is not None:
             return
-        if self._selection >= 0:
-            self._positions[self._selection] = self.scroll.verticalScrollBar().value()
-        self._selection = index
-        self._signature = signature
-        self._colours = _native_report_colours(settings)
-        self._style_surface()
-        old = self.scroll.takeWidget()
-        if old is not None:
-            old.deleteLater()
         self._canvas = QWidget()
         self._canvas.setObjectName("reportCanvas")
         body = QVBoxLayout(self._canvas)
@@ -111,8 +129,10 @@ class ReportView(QWidget):
             self._investments(body, reports.investment_report, settings)
         body.addStretch()
         self.scroll.setWidget(self._canvas)
-        position = self._positions.get(index, 0)
-        QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(position))
+        position = self._positions.pop(index, 0)
+        if position:
+            bar = self.scroll.verticalScrollBar()
+            QTimer.singleShot(0, self._canvas, lambda: bar.setValue(position))
 
     @property
     def caption_colour(self) -> str:

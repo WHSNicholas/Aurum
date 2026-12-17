@@ -45,7 +45,8 @@ class InstructionForm(QWidget):
         """
         super().__init__(parent)
         self.record = deepcopy(record or {})
-        self.snapshot = deepcopy(snapshot)
+        # The form only edits its own record and selected IDs. Source facts are read-only.
+        self.snapshot = snapshot.copy()
         self.manual_id = str(self.record.get("manual_entry_id") or self.record.get("id") or uuid4())
         self.record.setdefault("manual_entry_id", self.manual_id)
         self._sources = [str(value) for value in self.record.get("source_transactions", [])]
@@ -279,6 +280,9 @@ class SourcePicker(QDialog):
         self.setWindowTitle("Choose bank evidence")
         self.resize(920, 480)
         self.records = transactions
+        self._search_text = None
+        selected_ids = set(selected)
+        self._checked = set()
         visible_ids = {str(row["transaction_id"]) for row in transactions}
         self.unlisted = [value for value in selected if value not in visible_ids]
         layout = QVBoxLayout(self)
@@ -295,20 +299,21 @@ class SourcePicker(QDialog):
         self.table.setItemDelegateForColumn(0, CheckDelegate(self.table))
         self.table.installEventFilter(self)
         self.table.verticalHeader().hide()
+        amount_font = monetary_font(self.table.font())
         for index, row in enumerate(transactions):
             item = QTableWidgetItem()
             item.setFlags(
                 Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsSelectable
             )
-            item.setCheckState(
-                Qt.CheckState.Checked if str(row["transaction_id"]) in selected else Qt.CheckState.Unchecked
-            )
+            if str(row["transaction_id"]) in selected_ids:
+                self._checked.add(index)
+            item.setCheckState(Qt.CheckState.Checked if index in self._checked else Qt.CheckState.Unchecked)
             self.table.setItem(index, 0, item)
             for column, field in enumerate(("date", "account", "description", "amount"), 1):
                 value = monetary_text(row.get(field)) if field == "amount" else _text(row.get(field))
                 item = QTableWidgetItem(value.upper() if field == "description" else value)
                 if field == "amount":
-                    item.setFont(monetary_font(self.table.font()))
+                    item.setFont(amount_font)
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 self.table.setItem(index, column, item)
         self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
@@ -337,10 +342,7 @@ class SourcePicker(QDialog):
         """
         Return checked transaction identities together with existing evidence outside this month's table.
         """
-        return self.unlisted + [
-            str(record["transaction_id"]) for index, record in enumerate(self.records)
-            if self.table.item(index, 0).checkState() == Qt.CheckState.Checked
-        ]
+        return self.unlisted + [str(self.records[index]["transaction_id"]) for index in sorted(self._checked)]
 
     def eventFilter(self, watched, event) -> bool:
         """
@@ -357,9 +359,12 @@ class SourcePicker(QDialog):
         Search readable source facts without changing any checked evidence.
         """
         query = text.strip().casefold()
-        for index, record in enumerate(self.records):
-            facts = " ".join(_text(value) for value in record.values()).casefold()
-            self.table.setRowHidden(index, bool(query) and query not in facts)
+        if self._search_text is None:
+            self._search_text = [
+                " ".join(_text(value) for value in record.values()).casefold() for record in self.records
+            ]
+        for index, facts in enumerate(self._search_text):
+            self.table.setRowHidden(index, query not in facts)
 
     def _toggle_row(self, row: int, column: int) -> None:
         """
@@ -372,11 +377,16 @@ class SourcePicker(QDialog):
                 else Qt.CheckState.Checked
             )
 
-    def _update_count(self, *_args) -> None:
+    def _update_count(self, item: QTableWidgetItem | None = None) -> None:
         """
-        Show selection feedback immediately, including checked rows hidden by search.
+        Track only the checkbox that changed, retaining selected rows hidden by search.
         """
-        count = len(self.selected_sources())
+        if item is not None and item.column() == 0:
+            if item.checkState() == Qt.CheckState.Checked:
+                self._checked.add(item.row())
+            else:
+                self._checked.discard(item.row())
+        count = len(self.unlisted) + len(self._checked)
         self.count.setText(f"{count} transaction{'s' if count != 1 else ''} selected")
 
 

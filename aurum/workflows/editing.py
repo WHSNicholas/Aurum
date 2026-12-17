@@ -14,6 +14,7 @@ The same functions serve desktop forms and other explicit editing interfaces.
 # Imports
 from collections import Counter
 from datetime import date as Date
+from functools import cached_property
 import sqlite3
 from uuid import UUID, uuid4
 
@@ -21,8 +22,8 @@ from uuid import UUID, uuid4
 from aurum.database.bank_feeds import feed_snapshot
 from aurum.database.journal import _check_journal_sources, load_journal_entries
 from aurum.database.manual import (
-    _audit_snapshot, _check_claims, _check_plain_investment_receipt, _latest, _replace_entry, _retire_reviews,
-    load_manual_entries, load_opening_entry_ids, manual_case_revision, manual_context_revision,
+    _audit_snapshot, _check_claims, _check_plain_investment_receipt, _replace_entry, _retire_reviews,
+    load_manual_entries, load_opening_entry_ids, manual_case_revision, manual_display_revisions,
 )
 from aurum.database.reviews import _context, _digest, _json, _now, _require_idle, load_review_cases
 from aurum.database.transactions import load_transactions
@@ -41,8 +42,53 @@ from aurum.finance.securities import SecurityRegistry
 
 
 # %% 1. Journal Editing --------------------------------------------------------------------------------------
+class EditorRead:
+    """
+    Share the source picker and posting form's accounting within one editor transaction.
+
+    Only detached form data leaves the transaction. Each reload and save starts a fresh read.
+    """
+
+    def __init__(self, connection: sqlite3.Connection, accounts: AccountRegistry) -> None:
+        """
+        Retain the ordered bank evidence and the connection for this operation only.
+        """
+        self.connection = connection
+        self.accounts = accounts
+        self.transactions = load_transactions(connection)
+        self._revisions = {}
+
+    @cached_property
+    def entries(self) -> list[JournalEntry]:
+        """
+        Read posted events once when the form needs a revision or posting details.
+        """
+        return load_journal_entries(self.connection, self.accounts)
+
+    @cached_property
+    def manuals(self) -> list[dict]:
+        """
+        Resolve ownership from the latest saved instructions in the same transaction.
+        """
+        return load_manual_entries(self.connection)
+
+    def manual_revision(self, record: dict | None) -> str:
+        """
+        Fingerprint only the selected instruction, including its complete linked events and allocations.
+        """
+        if record is None:
+            return ""
+        identifier = record["manual_id"]
+        if identifier not in self._revisions:
+            self._revisions.update(manual_display_revisions(
+                self.connection, [record], self.transactions, self.entries,
+            ))
+        return self._revisions[identifier]
+
+
 def editor_snapshot(
     connection: sqlite3.Connection, accounts: AccountRegistry, manual_id: UUID | str | None = None,
+    *, snapshot: EditorRead | None = None,
 ) -> dict:
     """
     Read source choices and one saved instruction without rebuilding the unrelated monthly review queue.
@@ -50,6 +96,8 @@ def editor_snapshot(
     All bank facts remain available, including linked sources from other months. The selected instruction
     carries its live revision; saving still validates source ownership and complete-event revisions normally.
     """
+    if snapshot is None:
+        snapshot = EditorRead(connection, accounts)
     by_account = {item.id: item for item in accounts.accounts.values()}
     transactions = [
         {
@@ -59,16 +107,16 @@ def editor_snapshot(
             "amount": format(row.amount, ".2f"), "description": row.description,
             "source_file": row.source_file, "transfer_reference": row.transfer_reference or "",
         }
-        for row in load_transactions(connection)
+        for row in snapshot.transactions
     ]
     record = next((
-        row for row in load_manual_entries(connection) if str(row["manual_id"]) == str(manual_id)
+        row for row in snapshot.manuals if str(row["manual_id"]) == str(manual_id)
     ), None) if manual_id else None
     manuals = []
     if record is not None:
         submission, outcome = record["submission"], record["outcome"]
         entry = next((
-            item for item in load_journal_entries(connection, accounts)
+            item for item in snapshot.entries
             if item.id == record["journal_entry_id"]
         ), None) if record["journal_entry_id"] else None
         manuals.append({
@@ -78,7 +126,7 @@ def editor_snapshot(
             "instruction": submission.instruction, "human_response": submission.human_response,
             "source_transactions": [str(identifier) for identifier in submission.source_transactions],
             "status": record["status"], "question": record["question"] or "", "error": record["error"] or "",
-            "context_revision": manual_context_revision(connection, submission.id, accounts),
+            "context_revision": snapshot.manual_revision(record),
             "journal_entry_id": str(entry.id) if entry else "",
             "postings": [
                 {**line.model_dump(mode="json"), "account": by_account[line.account_id].name,
@@ -94,6 +142,7 @@ def load_journal_edit(
     *, securities: SecurityRegistry | None = None, budget: BudgetSettings | None = None,
     manual_id: UUID | str | None = None, source_ids: tuple = (), date: Date | str | None = None,
     replace_unposted_sources: bool = False, manual_revision: str | None = None,
+    snapshot: EditorRead | None = None,
 ) -> dict:
     """
     Read an editable event or seed a new form, including the revision needed for a safe save.
@@ -104,7 +153,9 @@ def load_journal_edit(
     event_id = UUID(str(event_id)) if event_id else None
     manual_id = UUID(str(manual_id)) if manual_id else None
     supplied_manual_id = manual_id
-    records = load_manual_entries(connection)
+    if snapshot is None:
+        snapshot = EditorRead(connection, accounts)
+    records = snapshot.manuals
     owned = next((row for row in records if row["manual_id"] == manual_id), None)
     if not isinstance(replace_unposted_sources, bool):
         raise ValueError("Replacing unposted bank links must be an explicit choice.")
@@ -114,8 +165,7 @@ def load_journal_edit(
     ):
         raise ValueError("Posted journal entries must retain their complete bank transaction links.")
     if replace_unposted_sources and manual_revision is not None:
-        current_revision = manual_context_revision(connection, manual_id, accounts) if manual_id else ""
-        if manual_revision != current_revision:
+        if manual_revision != snapshot.manual_revision(owned):
             raise ValueError("This manual entry is stale; reload it before changing its bank transactions.")
     replace_unposted_sources = replace_unposted_sources and owned is not None
     if owned is not None and owned.get("is_savings"):
@@ -132,8 +182,8 @@ def load_journal_edit(
     sources = {UUID(str(value)) for value in source_ids}
     if owned is not None and not replace_unposted_sources:
         sources.update(owned["submission"].source_transactions)
-    transactions = {row.transaction_id: row for row in load_transactions(connection)}
-    all_entries = load_journal_entries(connection, accounts)
+    transactions = {row.transaction_id: row for row in snapshot.transactions}
+    all_entries = snapshot.entries
     entries = [entry for entry in all_entries if entry.id == event_id or sources & {
         line.transaction_id for line in entry.lines if line.transaction_id is not None
     }]
@@ -168,40 +218,41 @@ def load_journal_edit(
         {"id": str(row["id"]), "status": row["status"], "case": row["case"].model_dump(mode="json")}
         for row in load_review_cases(connection)
         if sources & {item.transaction_id for item in row["case"].transactions}
-    ]
+    ] if sources else []
     answers = [tuple(row) for row in connection.execute(
         "SELECT id, transaction_id, payload, revision, status FROM review_actions "
         "WHERE kind = 'answer' ORDER BY rowid"
-    ) if UUID(row[1]) in sources]
+    ) if UUID(row[1]) in sources] if sources else []
     investment_accounts = {
         line.account_id for entry in all_entries for line in entry.lines
         if line.investment is not None or line.account_investment is not None
     }
-    current_manual_revision = manual_context_revision(connection, manual_id, accounts)
+    current_manual_revision = snapshot.manual_revision(owned)
+    account_data = [item.model_dump(mode="json") for item in accounts.accounts.values()]
+    security_data = [
+        item.model_dump(mode="json") for item in securities.securities.values()
+    ] if securities else []
+    entry_data = [item.model_dump(mode="json") for item in all_entries]
     revision = _digest({
         "manual_id": str(manual_id),
         "manual_revision": current_manual_revision,
         **({"replace_unposted_sources": True} if replace_unposted_sources else {}),
         "context": _context(selected, entries), "reviews": relevant_reviews, "answers": answers,
-        "accounts": [item.model_dump(mode="json") for item in accounts.accounts.values()],
-        "securities": [item.model_dump(mode="json") for item in securities.securities.values()]
-        if securities else [], "budget": budget_revision(budget),
-        "investment_history": [entry.model_dump(mode="json") for entry in all_entries if any(
-            line.account_id in investment_accounts for line in entry.lines
-        )],
+        "accounts": account_data, "securities": security_data, "budget": budget_revision(budget),
+        "investment_history": [
+            data for entry, data in zip(all_entries, entry_data, strict=True)
+            if any(line.account_id in investment_accounts for line in entry.lines)
+        ] if investment_accounts else [],
     })
     return {
         "journal_entry_id": str(event_id) if event_id else None, "manual_entry_id": str(manual_id),
-        "opening": event_id in load_opening_entry_ids(connection),
+        "opening": event_id is not None and event_id in load_opening_entry_ids(connection),
         "replace_unposted_sources": replace_unposted_sources,
         "manual_context_revision": current_manual_revision,
         "revision": revision, "entry": seed, "source_ids": [str(key) for key in sorted(sources, key=str)],
         "protected_trade": any(_is_protected_trade(entry, accounts) for entry in entries),
         "investment_disposals": {
-            "accounts": [item.model_dump(mode="json") for item in accounts.accounts.values()],
-            "securities": [item.model_dump(mode="json") for item in securities.securities.values()]
-            if securities else [],
-            "entries": [item.model_dump(mode="json") for item in all_entries],
+            "accounts": account_data, "securities": security_data, "entries": entry_data,
             "sources": [item.model_dump(mode="json") for item in selected],
             "investment_accounts": [
                 key for key in budget.investment_accounts
@@ -300,11 +351,14 @@ def _apply_journal_edit(
     if (payload.get("replace_unposted_sources")
             and not isinstance(payload.get("manual_context_revision"), str)):
         raise ValueError("Reload the manual entry before posting changed bank transaction links.")
+    # Recheck the submitted form against fresh accounting under the write lock. Reuse these facts only
+    # until the replacement starts, then read the new audit evidence directly from SQLite.
+    snapshot = EditorRead(connection, accounts)
     current = load_journal_edit(
         connection, payload.get("journal_entry_id"), accounts, securities=securities, budget=budget,
         manual_id=manual_id, source_ids=source_ids,
         replace_unposted_sources=payload.get("replace_unposted_sources", False),
-        manual_revision=payload.get("manual_context_revision"),
+        manual_revision=payload.get("manual_context_revision"), snapshot=snapshot,
     )
     if current["revision"] != payload.get("revision"):
         raise ValueError("This journal form is stale; refresh it before saving your changes.")
@@ -322,22 +376,24 @@ def _apply_journal_edit(
             raise ValueError("Investment cost or valuation changed; preview this disposal again")
         if not investment_postings_match(entry, expected_entry):
             raise ValueError("The disposal postings differ from their validated calculation")
-    entries = [old for old in load_journal_entries(connection, accounts) if
-               old.id == UUID(current["entry"]["id"]) or set(source_ids) & {
-                   line.transaction_id for line in old.lines if line.transaction_id is not None
-               }]
+    event_id = UUID(current["entry"]["id"])
+    selected_ids = set(source_ids)
+    entries = [
+        old for old in snapshot.entries
+        if old.id == event_id or any(line.transaction_id in selected_ids for line in old.lines)
+    ]
     if len(entries) == 1 and entry.id != entries[0].id:
         raise ValueError("A correction must preserve its journal event identity.")
     if len(entries) != 1 and entry.id in {old.id for old in entries}:
         raise ValueError("A merged event needs a new journal event identity.")
-    if not entries and any(old.id == entry.id for old in load_journal_entries(connection, accounts)):
+    if not entries and any(old.id == entry.id for old in snapshot.entries):
         raise ValueError("This event identity already belongs to another journal entry.")
     if disposal is None:
         _protect_trades(entries, entry, accounts)
         _check_plain_investment_receipt(connection, entry, accounts, budget)
     _check_journal_sources(connection, entry, accounts)
     validate_budget_labels(
-        (entry,), accounts, budget, tuple(entries), transactions=load_transactions(connection),
+        (entry,), accounts, budget, tuple(entries), transactions=snapshot.transactions,
         transfer_evidence=feed_snapshot(connection)["provenance"],
     )
     by_id = {account.id: account for account in accounts.accounts.values()}
@@ -356,7 +412,7 @@ def _apply_journal_edit(
     if new_unlinked_banks - old_unlinked_banks and not opening:
         raise ValueError("Bank activity needs imported evidence, or an explicit opening position.")
     opening = opening or bool(old_unlinked_banks)
-    saved = _latest(connection, manual_id)
+    saved = next((row for row in snapshot.manuals if row["manual_id"] == manual_id), None)
     if saved is not None and saved["status"] == "requesting":
         raise ValueError("A manual request is still in progress; finish or retry it before editing.")
     if len(entries) == 1 and entries[0] == entry and saved is not None and saved["status"] == "applied":
@@ -367,9 +423,9 @@ def _apply_journal_edit(
     )
     submission = ManualInput(
         id=manual_id, date=entry.date, instruction=instruction, source_transactions=source_ids,
-        context_revision=manual_context_revision(connection, manual_id, accounts),
+        context_revision=current["manual_context_revision"],
     )
-    sources = tuple(row for row in load_transactions(connection) if row.transaction_id in source_ids)
+    sources = tuple(row for row in snapshot.transactions if row.transaction_id in selected_ids)
     case = ManualCase(
         submission=submission, transactions=sources, required_sources=source_ids, entries=tuple(entries),
         revision=manual_case_revision(connection, submission, sources, entries, accounts),

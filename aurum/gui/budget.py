@@ -394,6 +394,7 @@ class BudgetForm(QWidget):
                 if (category.get("kind") if category.get("kind") in KINDS else "unknown") == kind
             ]
             self._row_keys[kind] = keys
+            table.setRowCount(len(keys))
             if kind == "unknown":
                 self.invalid_notice.setVisible(bool(keys))
                 self.invalid_label.setText(
@@ -401,7 +402,6 @@ class BudgetForm(QWidget):
                 )
             for row, key in enumerate(keys):
                 category = self.categories[key]
-                table.insertRow(row)
                 name = QTableWidgetItem(category.get("name", key))
                 name.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 name.setData(Qt.ItemDataRole.UserRole, key)
@@ -508,19 +508,22 @@ class BudgetForm(QWidget):
         """
         Start independent planning in the draft while preserving every existing effective override.
         """
-        previous = deepcopy(self.data)
-        boundary = previous.get("monthly_plans_from")
+        boundary = self.data.get("monthly_plans_from")
         overrides = self.data.setdefault("monthly_overrides", {})
+        targets = overrides.setdefault(self._month, {})
         if boundary is None or self._month < boundary:
+            # Each month inherits only from category defaults. Resolve its own overrides before moving
+            # the boundary, leaving all other months unchanged.
             for month in tuple(overrides):
                 if month >= self._month and (boundary is None or month < boundary):
                     overrides[month] = {
-                        key: {"amount": amount} for key, amount in _raw_targets(previous, month).items()
+                        key: {"amount": amount} for key, amount in _raw_targets(self.data, month).items()
                     }
             self.data["monthly_plans_from"] = self._month
-        targets = overrides.setdefault(self._month, {})
-        for key, amount in _raw_targets(previous, self._month).items():
-            targets.setdefault(key, {"amount": amount})
+            return
+        for key in self.categories:
+            if key not in targets:
+                targets[key] = {"amount": None}
 
     def _set_amount(self, key: str, text: str) -> None:
         """
@@ -731,8 +734,10 @@ class BudgetForm(QWidget):
             + "Links apply to every month; save them with Setup."
         )
         button.setAccessibleDescription(f"{len(keys)} linked accounts. " + ", ".join(labels))
-        for table in self.tables.values():
-            table.resize_link_rows()
+        # Construction sizes each completed table once after all its link buttons have been added.
+        if not self._building:
+            for table in self.tables.values():
+                table.resize_link_rows()
 
     def _close_accounts(self) -> None:
         """

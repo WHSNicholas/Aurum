@@ -3,7 +3,7 @@
 #                                                 Workflows - Analysis                                                 #
 # -------------------------------------------------------------------------------------------------------------------- #
 """
-Prepare daily balance-sheet accounts and reporting-month cash flows from one posted ledger and its saved prices.
+Prepare daily account balances and reporting-month cash flows from the posted ledger and its saved prices.
 """
 
 # %% 0. Preamble ---------------------------------------------------------------------------------------------
@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 # Aurum imports
 from aurum.finance.accounts import AccountRegistry, AccountType
-from aurum.finance.budget import BudgetProjection, BudgetSettings, _cents, _money, project_budget_entry
+from aurum.finance.budget import BudgetProjection, BudgetProjector, BudgetSettings, _cents, _money
 from aurum.finance.dates import reporting_month, working_month_end, working_month_start
 from aurum.finance.investments import PriceQuote
 from aurum.finance.journal import JournalEntry
@@ -123,6 +123,7 @@ def build_analysis_history(
     """
     cutoff = period.cutoff
     by_month = defaultdict(_CashFlow)
+    projector = None
     openings = set(opening_entry_ids)
     posted = []
     balance_accounts = tuple(
@@ -138,7 +139,9 @@ def build_analysis_history(
         if entry.date > cutoff:
             continue
         posted.append(entry)
-        projection = project_budget_entry(entry, accounts, budget, opening=entry.id in openings)
+        if projector is None:
+            projector = BudgetProjector(accounts, budget)
+        projection = projector(entry, opening=entry.id in openings)
         by_month[reporting_month(entry.date)].add(projection)
     if not posted:
         return AnalysisHistory(month=period.month, cutoff=cutoff, balance_accounts=balance_accounts,

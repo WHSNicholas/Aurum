@@ -55,7 +55,8 @@ class JournalEditor(QDialog):
         if not embedded:
             self.resize(1320, 800)
             self.setMinimumSize(1040, 570)
-        self.context = deepcopy(context)
+        # The worker hands off detached evidence. Only the editable event needs a private draft.
+        self.context = context.copy()
         self._opening = bool(context.get("opening"))
         self.entry = deepcopy(context.get("entry") or {})
         self.entry.setdefault("id", str(uuid4()))

@@ -13,7 +13,9 @@ from datetime import date
 from decimal import Decimal
 from math import ceil, floor, log10
 
-from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QPointF, QRectF, Qt, QVariantAnimation, Signal
+from PySide6.QtCore import (
+    QAbstractAnimation, QEasingCurve, QPointF, QRect, QRectF, Qt, QVariantAnimation, Signal,
+)
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
@@ -111,11 +113,17 @@ class HistoryChart(QWidget):
         """
         if self.current != index:
             self._pin_animation.stop()
+            if not self.cash:
+                self._repaint_marker()
+        changed = self.current != index or self._series != series
         self.current, self._series = index, series
         instructions = "Click or press Enter to toggle a pin. Arrow keys move and Escape clears."
         self.setToolTip(tooltip if index >= 0 else "")
         self.setAccessibleDescription("\n".join(filter(None, (description, price_detail, instructions))))
-        self.update()
+        if not self.cash:
+            self._repaint_marker()
+        elif changed or self._keyboard_focus:
+            self.update()
 
     def emphasize_pin(self) -> None:
         """
@@ -136,8 +144,11 @@ class HistoryChart(QWidget):
         """
         Repaint only the column containing the daily marker.
         """
-        if 0 <= self.current < len(self.dates) and not self._plot.isEmpty():
-            column = QRectF(self._x(self.current) - 7, 0, 14, self.height())
+        index = self.current
+        if index < 0 and self._keyboard_focus:
+            index = len(self.dates) - 1
+        if 0 <= index < len(self.dates) and not self._plot.isEmpty():
+            column = QRectF(self._x(index) - 7, 0, 14, self.height())
             self.update(column.toAlignedRect())
 
     def paintEvent(self, event) -> None:
@@ -155,10 +166,11 @@ class HistoryChart(QWidget):
             self._plot = plot
             self._line_path = None
         muted = _colour(self, "muted")
+        border = QPen(_colour(self, "border"), 1)
         lo, hi = self._ticks[0], self._ticks[-1]
         for tick, text in zip(self._ticks, self._tick_labels):
             y = self._plot.bottom() - self._plot.height() * (tick - lo) / (hi - lo)
-            painter.setPen(QPen(_colour(self, "control_border" if self.cash and tick == 0 else "border"), 1))
+            painter.setPen(QPen(_colour(self, "control_border"), 1) if self.cash and tick == 0 else border)
             painter.drawLine(QPointF(self._plot.left(), y), QPointF(self._plot.right(), y))
             painter.setPen(muted)
             painter.drawText(QRectF(0, y - 8, width, 16), Qt.AlignmentFlag.AlignRight |
@@ -171,7 +183,7 @@ class HistoryChart(QWidget):
             if self.cash:
                 self._draw_bars(painter, sequence, trace, ink)
             else:
-                self._draw_line(painter, trace.values, ink)
+                self._draw_line(painter, trace.values, ink, event.rect())
         if self.provisional:
             painter.setBrush(_colour(self, self._background_role))
             painter.setPen(QPen(_colour(self, "warning_text"), 1.4))
@@ -254,6 +266,8 @@ class HistoryChart(QWidget):
         index, series = self._observation(event.position())
         if event.button() == Qt.MouseButton.LeftButton and index >= 0:
             self.setFocus(Qt.FocusReason.MouseFocusReason)
+            if self._keyboard_focus:
+                self.update()
             self._keyboard_focus = False
             self.pin.emit(index, series)
             event.accept()
@@ -320,7 +334,7 @@ class HistoryChart(QWidget):
         y = self._plot.bottom() - self._plot.height() * (float(value) - lo) / (hi - lo)
         return QPointF(self._x(index), y)
 
-    def _draw_line(self, painter: QPainter, values: tuple, ink: QColor) -> None:
+    def _draw_line(self, painter: QPainter, values: tuple, ink: QColor, dirty: QRect) -> None:
         """
         Retain every daily close in the path while keeping repeated pointer inspections inexpensive.
         """
@@ -330,11 +344,24 @@ class HistoryChart(QWidget):
         if len(values) == 1:
             painter.drawPoint(self._point(0, values[0]))
             return
-        if self._line_path is None:
-            self._line_path = QPainterPath(self._point(0, values[0]))
-            for index in range(1, len(values)):
-                self._line_path.lineTo(self._point(index, values[index]))
-        painter.drawPath(self._line_path)
+        # Inspection usually invalidates just two narrow columns. Include the segments crossing their
+        # edges and leave room for the rounded, antialiased stroke.
+        first, last = 0, len(values) - 1
+        if dirty.width() < self._plot.width() / 2:
+            pitch = self._plot.width() / last
+            first = max(0, floor((dirty.left() - self._plot.left() - 4) / pitch))
+            last = min(last, ceil((dirty.right() - self._plot.left() + 4) / pitch))
+            if first >= last:
+                return
+        elif self._line_path is not None:
+            painter.drawPath(self._line_path)
+            return
+        path = QPainterPath(self._point(first, values[first]))
+        for index in range(first + 1, last + 1):
+            path.lineTo(self._point(index, values[index]))
+        if first == 0 and last == len(values) - 1:
+            self._line_path = path
+        painter.drawPath(path)
 
     def _draw_bars(self, painter: QPainter, series: int, trace: ChartTrace, ink: QColor) -> None:
         """
@@ -444,7 +471,8 @@ class CategoryChart(QWidget):
         """
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setFont(_font(12))
+        name_font = _font(12)
+        painter.setFont(name_font)
         if not self.values:
             painter.setPen(_colour(self, "muted"))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignVCenter, "No spending in this month.")
@@ -453,33 +481,42 @@ class CategoryChart(QWidget):
         refund = float(max(-min(v for _, v in self.values), 0))
         scale = self.width() / max(1e-20, largest + refund)
         zero = refund * scale
-        painter.setFont(_font(11, money=True))
+        muted = _colour(self, "muted")
+        foreground = _colour(self, "text")
+        fill = _colour(self, "analysis_category")
+        percent_font = _font(11, money=True)
+        amount_font = _font(12, money=True)
+        painter.setFont(percent_font)
         share_width = max(painter.fontMetrics().horizontalAdvance(text) for text in self.shares) + 2
-        for index, (name, value) in enumerate(self.values):
+        # The outer Analysis scroll area can expose just a few rows of a long category ranking.
+        first = max(0, event.rect().top() // 36)
+        stop = min(len(self.values), event.rect().bottom() // 36 + 1)
+        for index in range(first, stop):
+            name, value = self.values[index]
             y = index * 36
             amount = money(value)
-            painter.setFont(_font(11, money=True))
-            painter.setPen(_colour(self, "muted"))
+            painter.setFont(percent_font)
+            painter.setPen(muted)
             right = self.width() - share_width
             painter.drawText(QRectF(right, y, share_width, 19), Qt.AlignmentFlag.AlignRight,
                              self.shares[index])
-            painter.setPen(_colour(self, "text"))
-            painter.setFont(_font(12, money=True))
+            painter.setPen(foreground)
+            painter.setFont(amount_font)
             w = painter.fontMetrics().horizontalAdvance(amount) + 3
             amount_left = right - w - 10
             painter.drawText(QRectF(amount_left, y, w, 19), Qt.AlignmentFlag.AlignRight, amount)
-            painter.setFont(_font(12))
+            painter.setFont(name_font)
             available = max(0, amount_left - 10)
             name = painter.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, available)
             painter.drawText(QRectF(0, y, available, 19), Qt.AlignmentFlag.AlignLeft, name)
             endpoint = zero + float(value) * scale
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(_colour(self, "analysis_category"))
+            painter.setBrush(fill)
             if value:
                 bar = QRectF(min(zero, endpoint), y + 20, abs(endpoint - zero), 8)
                 painter.drawRoundedRect(bar, 4, 4)
             if refund:
-                painter.setPen(QPen(_colour(self, "muted"), 1))
+                painter.setPen(QPen(muted, 1))
                 anchor = min(max(.5, zero), self.width() - .5)
                 painter.drawLine(QPointF(anchor, y + 18), QPointF(anchor, y + 30))
 

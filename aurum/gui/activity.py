@@ -53,6 +53,9 @@ class ActivityPage(QWidget):
         self.identity = identity
         self.columns = columns
         self.records = []
+        self._row_indices = {}
+        self._search_text = {}
+        self._money_font = None
         self.snapshot = {}
         self.current = None
         self._loading = False
@@ -173,26 +176,40 @@ class ActivityPage(QWidget):
         """
         Select a saved row by its stable identity, including a row hidden by the search text.
         """
-        for index, record in enumerate(self.records):
-            if str(record.get(self.identity, "")) == str(identifier):
-                self.search.clear()
-                self.table.setRowHidden(index, False)
-                self.table.selectRow(index)
-                return True
-        return False
+        index = self._row_indices.get(str(identifier))
+        if index is None:
+            return False
+        self.search.clear()
+        self.table.setRowHidden(index, False)
+        self.table.selectRow(index)
+        return True
 
-    def _set_records(self, records: list[dict]) -> None:
+    def _set_records(self, records: list[dict]) -> bool:
         """
-        Replace table facts while preserving the selected form and any unsubmitted changes.
+        Install fresh records and report whether any displayed rows needed replacing.
+
+        Reuse Qt items only for equal records in the same position. Selection, detail cards and draft
+        handling still follow the new snapshot even if every row was unchanged.
         """
         selected = str(self.current.get(self.identity, "")) if self.current else None
         dirty = self.has_unsaved_changes()
+        previous = self.records
         self.records = records
+        self._row_indices = {str(row[self.identity]): index for index, row in enumerate(records)}
         self._loading = True
-        self.table.setRowCount(len(records))
+        changed = len(records) != len(previous)
+        if changed:
+            self.table.setRowCount(len(records))
+        self._search_text.clear()
         money_font = monetary_font(self.table.font())
+        font_changed = money_font != self._money_font
+        self._money_font = money_font
         for row_index, record in enumerate(records):
-            for column_index, (field, _) in enumerate(self.columns):
+            if not font_changed and row_index < len(previous) and record == previous[row_index]:
+                continue
+            changed = True
+            items = []
+            for field, _ in self.columns:
                 value = record.get(field, "")
                 if field in {"status", "review_status"}:
                     value = _status_text(value)
@@ -206,10 +223,11 @@ class ActivityPage(QWidget):
                 if monetary:
                     item.setFont(money_font)
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                self.table.setItem(row_index, column_index, item)
-        selected_index = next(
-            (index for index, row in enumerate(records) if str(row.get(self.identity)) == selected), None,
-        )
+                items.append(item)
+            self._format_row(record, items)
+            for column, item in enumerate(items):
+                self.table.setItem(row_index, column, item)
+        selected_index = self._row_indices.get(selected)
         if selected_index is not None:
             self.table.selectRow(selected_index)
             if not dirty:
@@ -220,27 +238,38 @@ class ActivityPage(QWidget):
             self._show_record(None)
         self._loading = False
         self._filter_changed()
+        return changed
+
+    def _format_row(self, record: dict, items: list[QTableWidgetItem]) -> None:
+        """
+        Apply page-specific tooltips and alignment before inserting a new row into the live table.
+        """
+
+    def _matches_search(self, index: int, query: str) -> bool:
+        """
+        Fold all saved fields once per searched row and discard the text on each new snapshot.
+        """
+        if not query:
+            return True
+        if index not in self._search_text:
+            values = self.records[index].values()
+            self._search_text[index] = " ".join(_text(value) for value in values).casefold()
+        return query in self._search_text[index]
 
     def _filter_changed(self) -> None:
         """
         Filter table rows locally without discarding edits or sending an inference request.
         """
         query = self.search.text().casefold().strip()
-        shown = 0
-        for index, record in enumerate(self.records):
-            visible = self._include_record(record) and (
-                not query or query in " ".join(_text(value) for value in record.values()).casefold()
-            )
-            self.table.setRowHidden(index, not visible)
-            shown += int(visible)
+        shown = len(self.records)
+        if query or self.table.verticalHeader().hiddenSectionCount():
+            for index in range(len(self.records)):
+                visible = self._matches_search(index, query)
+                self.table.setRowHidden(index, not visible)
+                if not visible:
+                    shown -= 1
         self.table.set_empty(not shown)
         self.empty.hide()
-
-    def _include_record(self, record: dict) -> bool:
-        """
-        Include every row unless a page supplies a more specific status filter.
-        """
-        return True
 
     def _selection_changed(self) -> None:
         """
@@ -517,29 +546,32 @@ class TransactionsPage(ActivityPage):
         available = snapshot.get("ready") and not snapshot.get("error")
         self.new_button.setEnabled(bool(available and not self._busy))
         previous = self.current or {}
-        self._set_records(_transaction_rows(snapshot))
+        changed = self._set_records(_transaction_rows(snapshot))
         if self.current is None and previous.get("row_id", "").startswith("manual:"):
             for index, row in enumerate(self.records):
                 if self.table.isRowHidden(index) or row.get("manual_entry_id") != previous["manual_entry_id"]:
                     continue
                 self.table.selectRow(index)
                 break
-        for row, record in enumerate(self.records):
-            source = str(record.get("source_file") or "")
-            if record.get("source_label") == "Manual Journal":
-                amount_cell = self.table.item(row, 3)
-                amount_cell.setToolTip(
-                    f"{amount_cell.text()} · Total journal debits" if record.get("postings")
-                    else "Awaiting journal postings"
-                )
-            source_label = str(record.get("source_label") or Path(source).name)
-            self.table.item(row, 4).setText(source_label)
-            source_tip = f"{source_label}\n{source}" if source and source != source_label else source_label
-            self.table.item(row, 4).setToolTip(source_tip)
-            for column in (3, 4, 5):
-                self.table.item(row, column).setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._column_widths = None
-        self._size_columns()
+        if changed:
+            self._column_widths = None
+            self._size_columns()
+
+    def _format_row(self, record: dict, items: list[QTableWidgetItem]) -> None:
+        """
+        Distinguish manual totals and retain the complete statement path behind the source label.
+        """
+        source = str(record.get("source_file") or "")
+        if record.get("source_label") == "Manual Journal":
+            items[3].setToolTip(
+                f"{items[3].text()} · Total journal debits" if record.get("postings")
+                else "Awaiting journal postings"
+            )
+        label = str(record.get("source_label") or Path(source).name)
+        items[4].setText(label)
+        items[4].setToolTip(f"{label}\n{source}" if source and source != label else label)
+        for column in (3, 4, 5):
+            items[column].setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
     def eventFilter(self, watched, event) -> bool:
         """
@@ -811,8 +843,7 @@ class TransactionsPage(ActivityPage):
         self.empty.setText(message)
         self.empty.setVisible(bool(message))
         if self.current:
-            selected = next((row for row, record in enumerate(self.records)
-                             if record.get(self.identity) == self.current.get(self.identity)), None)
+            selected = self._row_indices.get(str(self.current[self.identity]))
             if selected is None or self.table.isRowHidden(selected):
                 self._loading = True
                 self.table.clearSelection()
@@ -988,6 +1019,9 @@ class ReviewPage(ActivityPage):
         )
         self._pending_submission = None
         self._drafts = {}
+        self._draft_labels = set()
+        self._retained_draft = None
+        self._entries_by_id = {}
         self._awaiting_refresh = False
         self._feedback = ""
         self._batch_feedback = ""
@@ -1222,6 +1256,7 @@ class ReviewPage(ActivityPage):
                 "status": "import_conflict",
             })
         entries = {str(row["journal_entry_id"]): row for row in snapshot.get("entries", [])}
+        self._entries_by_id = entries
         labels = {"needs_answer": "Review", "ready": "Ready", "retry": "Review", "complete": "Posted"}
         for row in rows:
             state = self._work_state(row)
@@ -1253,9 +1288,6 @@ class ReviewPage(ActivityPage):
         Add one completed event per journal identity while retaining actionable work and response routes.
         """
         active = [row for row in rows if row["work_state"] != "complete"]
-        history = [row for row in rows if row["work_state"] == "complete" and (
-            not row.get("journal_entry_id") or row.get("status") in {"withdrawn", "superseded"}
-        )]
         by_source = {}
         for identifier, entry in entries.items():
             sources = entry.get("source_transactions") or [
@@ -1273,9 +1305,13 @@ class ReviewPage(ActivityPage):
             for source in sources:
                 if str(source) in by_source:
                     blocked.setdefault(by_source[str(source)], row)
-        completed = {}
+        history, completed = [], {}
         for row in rows:
-            if row["work_state"] == "complete" and row.get("journal_entry_id") and row not in history:
+            if row["work_state"] != "complete":
+                continue
+            if not row.get("journal_entry_id") or row.get("status") in {"withdrawn", "superseded"}:
+                history.append(row)
+            else:
                 completed.setdefault(str(row["journal_entry_id"]), []).append(row)
         self._review_aliases = {}
         posted = []
@@ -1372,21 +1408,7 @@ class ReviewPage(ActivityPage):
             self._show_record(self.current)
         for column, width in ((0, 104), (2, 104), (3, 88)):
             self.table.setColumnWidth(column, width)
-        for index, row in enumerate(self.records):
-            if row[self.identity] in self._drafts:
-                self.table.item(index, 3).setText("Unsaved")
-            self.table.item(index, 2).setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.table.item(index, 2).setToolTip(row.get("amount_hint", ""))
-            self.table.item(index, 3).setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            question = row.get("question") or row.get("reason") or row.get("message") or row.get("review_result")
-            if not question and row["kind"] == "investment":
-                question = (
-                    f"Choose the investment treatment for line {row['line_number']}: {row.get('account', '')}."
-                )
-            self.table.item(index, 1).setToolTip(
-                f"{row.get('account', '')}\n{row.get('description', '')}\n"
-                f"{row.get('display_amount', '')} AUD\n{row['status_label']}\n{question or ''}"
-            )
+        self._sync_draft_labels()
         month = snapshot.get("month") or "the selected reporting month"
         dates = f"{snapshot.get('period_start', '')} to {snapshot.get('period_end', '')}"
         self.process_button.setToolTip(f"Process {snapshot.get('month') or 'selected month'}")
@@ -1395,6 +1417,38 @@ class ReviewPage(ActivityPage):
             "including complete linked events outside the month. Classify investment movements separately."
         )
         self._update_controls()
+
+    def _format_row(self, record: dict, items: list[QTableWidgetItem]) -> None:
+        """
+        Keep the question and amount explanation available without widening the review table.
+        """
+        items[2].setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        items[2].setToolTip(record.get("amount_hint", ""))
+        items[3].setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        question = (
+            record.get("question") or record.get("reason") or record.get("message")
+            or record.get("review_result")
+        )
+        if not question and record["kind"] == "investment":
+            question = (
+                f"Choose the investment treatment for line {record['line_number']}: "
+                f"{record.get('account', '')}."
+            )
+        items[1].setToolTip(
+            f"{record.get('account', '')}\n{record.get('description', '')}\n"
+            f"{record.get('display_amount', '')} AUD\n{record['status_label']}\n{question or ''}"
+        )
+
+    def _sync_draft_labels(self) -> None:
+        """
+        Restore saved labels after acknowledgement or discard, including on otherwise unchanged rows.
+        """
+        for identifier in self._draft_labels | self._drafts.keys():
+            index = self._row_indices.get(identifier)
+            if index is not None:
+                label = "Unsaved" if identifier in self._drafts else self.records[index]["status_label"]
+                self.table.item(index, 3).setText(label)
+        self._draft_labels = set(self._drafts)
 
     def has_unsaved_changes(self) -> bool:
         """
@@ -1458,18 +1512,18 @@ class ReviewPage(ActivityPage):
         Reveal a stable typed review item while retaining every unsaved response.
         """
         identifier = str(identifier)
-        if not any(row["review_id"] == identifier for row in self.records):
+        if identifier not in self._row_indices:
             identifier = self._review_aliases.get(identifier, identifier)
-        target = next((row for row in self.records if row["review_id"] == identifier), None)
-        if target is None:
+        row = self._row_indices.get(identifier)
+        if row is None:
             return False
+        target = self.records[row]
         selected_filter = (
             3 if target.get("suppressed_by") else 0 if target.get("posted_complete") else
             3 if target["work_state"] == "complete" else 2 if target["work_state"] == "ready" else 1
         )
         self.filter.setCurrentIndex(selected_filter)
         self.search.clear()
-        row = next(index for index, item in enumerate(self.records) if item["review_id"] == identifier)
         self.table.selectRow(row)
         return bool(self.current and self.current["review_id"] == identifier)
 
@@ -1630,13 +1684,10 @@ class ReviewPage(ActivityPage):
             self.dirty_changed.emit(False)
         self._update_controls()
 
-    def _include_record(self, record: dict) -> bool:
+    def _include_record(self, record: dict, selected: int) -> bool:
         """
         Filter by next action while retaining full history for deliberate corrections.
         """
-        if not hasattr(self, "filter"):
-            return True
-        selected = self.filter.currentIndex()
         if selected == 3:
             return True
         if record.get("suppressed_by"):
@@ -1655,20 +1706,16 @@ class ReviewPage(ActivityPage):
         query = self.search.text().casefold().strip()
         dirty = self.has_unsaved_changes()
         selected = self.current.get(self.identity) if self.current else None
-        counts = {"bank": 0, "manual": 0, "investment": 0, "feed": 0, "budget": 0, "journal": 0}
-        retained, selected_row = False, None
+        status = self.filter.currentIndex() if hasattr(self, "filter") else 3
+        selected_row = self._row_indices.get(selected)
+        retained, shown = False, False
         previous_loading, self._loading = self._loading, True
         for index, record in enumerate(self.records):
-            matches = self._include_record(record) and (
-                not query or query in " ".join(_text(value) for value in record.values()).casefold()
-            )
-            keep = dirty and record.get(self.identity) == selected
+            matches = self._include_record(record, status) and self._matches_search(index, query)
+            keep = dirty and index == selected_row
             self.table.setRowHidden(index, not (matches or keep))
-            if matches:
-                counts[record["kind"]] += 1
+            shown = shown or matches or keep
             retained = retained or (keep and not matches)
-            if record.get(self.identity) == selected:
-                selected_row = index
         if selected_row is not None and not self.table.isRowHidden(selected_row):
             self.table.selectRow(selected_row)
         elif not dirty:
@@ -1677,11 +1724,12 @@ class ReviewPage(ActivityPage):
             self.current = None
             self._show_record(None)
         self._loading = previous_loading
-        self.table.set_empty(not sum(counts.values()) and not retained)
+        self.table.set_empty(not shown)
         if self._refresh_error or self.snapshot.get("error") or self.snapshot.get("ready") is False:
             message = "Reviews unavailable. Refresh the workspace after resolving the error."
         else:
             message = ""
+        self._retained_draft = selected if retained else None
         if retained:
             message = "\n".join(filter(None, (message, "Your edited response is kept visible.")))
         self.empty.setText(message)
@@ -1762,10 +1810,7 @@ class ReviewPage(ActivityPage):
         self._active_details = None
         if record is None:
             return
-        entry = record.get("journal_entry") or next((
-            item for item in self.snapshot.get("entries", [])
-            if item.get("journal_entry_id") == record.get("journal_entry_id")
-        ), None)
+        entry = record.get("journal_entry") or self._entries_by_id.get(record.get("journal_entry_id"))
         if entry is None and record.get("postings"):
             entry = {
                 **record, "description": record.get("instruction") or record.get("description") or "",
@@ -2010,12 +2055,13 @@ class ReviewPage(ActivityPage):
         """
         self._feedback = ""
         self._capture_draft()
-        for index, record in enumerate(self.records):
-            item = self.table.item(index, 3)
-            if item is not None:
-                item.setText("Unsaved" if record[self.identity] in self._drafts else record["status_label"])
+        drafts_changed = self._draft_labels != self._drafts.keys()
+        if drafts_changed:
+            self._sync_draft_labels()
         self._update_controls()
-        self._filter_changed()
+        selected = self.current.get(self.identity) if self.current else None
+        if drafts_changed or self._retained_draft and self._retained_draft != selected:
+            self._filter_changed()
         self.dirty_changed.emit(self.has_unsaved_changes())
 
     def _save(self) -> None:
@@ -2171,13 +2217,6 @@ class JournalPage(ActivityPage):
         self._set_records(rows)
         for column, width in ((0, 112), (2, 130), (3, 130), (4, 134)):
             self.table.setColumnWidth(column, width)
-        for index, row in enumerate(self.records):
-            self.table.item(index, 4).setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.table.item(index, 4).setToolTip(row["budget_tooltip"])
-            self.table.item(index, 1).setToolTip(
-                f"{row.get('description', '')}\nDebit accounts: {row['debit_accounts'] or '-'}\n"
-                f"Credit accounts: {row['credit_accounts'] or '-'}"
-            )
         self.process_button.setToolTip(f"Process {snapshot.get('month') or 'selected month'}")
         self.process_button.setAccessibleDescription(
             f"Process bank transactions, saved answers and manual instructions for "
@@ -2185,6 +2224,17 @@ class JournalPage(ActivityPage):
             "and complete linked events."
         )
         self._update_controls()
+
+    def _format_row(self, record: dict, items: list[QTableWidgetItem]) -> None:
+        """
+        Keep budget classifications and both sets of posting accounts available on hover.
+        """
+        items[4].setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        items[4].setToolTip(record["budget_tooltip"])
+        items[1].setToolTip(
+            f"{record.get('description', '')}\nDebit accounts: {record['debit_accounts'] or '-'}\n"
+            f"Credit accounts: {record['credit_accounts'] or '-'}"
+        )
 
     def set_busy(self, busy: bool) -> None:
         """
@@ -2243,16 +2293,13 @@ class JournalPage(ActivityPage):
         row = selected[0].row() if selected else -1
         self.current = self.records[row] if 0 <= row < len(self.records) else None
         self._show_record(self.current)
-        if self.current:
-            self._open_selected_viewer()
 
     def _filter_changed(self) -> None:
         """
         Show availability errors and hide details when the selected event leaves the visible results.
         """
         super()._filter_changed()
-        selected = next((index for index, row in enumerate(self.records)
-                         if self.current and row.get(self.identity) == self.current.get(self.identity)), None)
+        selected = self._row_indices.get(str(self.current[self.identity])) if self.current else None
         if selected is None or self.table.isRowHidden(selected):
             previous_loading, self._loading = self._loading, True
             self.table.clearSelection()
@@ -2282,6 +2329,8 @@ class JournalPage(ActivityPage):
         if not 0 <= row < len(self.records) or self.table.isRowHidden(row):
             return
         record = self.records[row]
+        if self.current is record and not self.detail.isHidden():
+            return
         self.current = record
         self._show_record(record)
 

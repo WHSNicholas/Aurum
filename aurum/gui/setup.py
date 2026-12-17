@@ -316,7 +316,6 @@ class SetupPage(QWidget):
         Apply saved ledger context without replacing unposted opening fields or their original revisions.
         """
         self.bank_openings.set_contexts(contexts)
-        self._update_labels()
 
     def guard_opening_changes(self) -> bool:
         """
@@ -359,7 +358,8 @@ class SetupPage(QWidget):
         self._month = month
         if "budget" in self.forms and "budget" not in self._dirty:
             self.forms["budget"].set_reporting_month(month)
-        self._update_summary()
+        else:
+            self._update_budget_summary()
 
     def current_section(self) -> str:
         """
@@ -514,12 +514,12 @@ class SetupPage(QWidget):
         row.addWidget(frame, 1)
         return value, detail
 
-    def _update_summary(self) -> None:
+    def _update_account_summary(self) -> None:
         """
-        Reflect current drafts in the account and budget summaries and keep both theme controls in sync.
+        Count draft account types without serialising the full catalogue on each edit.
         """
         account_form = self.forms.get("accounts")
-        values = account_form.value() if account_form is not None else []
+        values = account_form.records if account_form is not None else ()
         counts = {kind: 0 for kind in ("asset", "liability", "equity", "income", "expense")}
         for item in values:
             if item.get("account_type") in counts:
@@ -529,6 +529,11 @@ class SetupPage(QWidget):
             f"{counts['income']} income · {counts['expense']} expenses"
             if account_form is not None else "Unavailable"
         )
+
+    def _update_budget_summary(self) -> None:
+        """
+        Follow changes to the monthly totals and their validation feedback.
+        """
         budget = self.forms.get("budget")
         info = budget.summary_info() if budget is not None else {}
         totals = info.get("totals", {})
@@ -548,6 +553,11 @@ class SetupPage(QWidget):
         self.budget_detail.set_summary(" · ".join(allocation_lines[:2]), allocation_lines[2])
         self.budget_value.setToolTip(f"{month_name} · {labels.get(info.get('status'), 'Unavailable')}")
         self.budget_detail.setToolTip("\n".join(filter(None, (allocation_text, info.get("detail", "")))))
+
+    def _update_theme_summary(self) -> None:
+        """
+        Keep the picker and swatches in sync with the current report draft.
+        """
         reports = self.forms.get("reports")
         if reports is None:
             return
@@ -714,6 +724,8 @@ class SetupPage(QWidget):
         """
         Suspend settings changes while the current workspace job uses saved configuration.
         """
+        if self._busy == busy:
+            return
         self._busy = busy
         self.bank_connection.set_busy(busy)
         self.security_suggestions.setEnabled(not busy)
@@ -733,6 +745,9 @@ class SetupPage(QWidget):
         self._update_workspace_notice(choices, read)
         for kind in kinds:
             self._load(kind, choices, read)
+        self._update_account_summary()
+        self._update_budget_summary()
+        self._update_theme_summary()
 
     def _load(self, kind: str, choices: dict, read) -> None:
         """
@@ -754,7 +769,7 @@ class SetupPage(QWidget):
             })
             if kind == "budget":
                 form.set_reporting_month(self._month)
-                form.summary_changed.connect(self._update_summary)
+                form.summary_changed.connect(self._update_budget_summary)
             elif kind == "accounts":
                 form.budget_changed.connect(self._edit_account_budget)
             form.changed.connect(lambda selected=kind: self._mark_dirty(selected))
@@ -809,7 +824,6 @@ class SetupPage(QWidget):
         if self.forms.get(kind) is form:
             form.restore_view_state(state)
             self.pages[kind].verticalScrollBar().setValue(position)
-            self._update_summary()
 
     def _choices(self, read) -> dict:
         """
@@ -870,6 +884,10 @@ class SetupPage(QWidget):
         self.errors[kind].hide()
         if kind == "budget":
             self._sync_account_budget()
+        elif kind == "accounts":
+            self._update_account_summary()
+        elif kind == "reports":
+            self._update_theme_summary()
         self._update_labels()
 
     def _sync_account_budget(self) -> None:
@@ -877,8 +895,17 @@ class SetupPage(QWidget):
         Supply account rows with the current budget draft without replacing any account metadata.
         """
         accounts, budget = self.forms.get("accounts"), self.forms.get("budget")
-        if accounts is not None:
-            accounts.set_budget_context(budget.value() if budget is not None else None)
+        if accounts is None:
+            return
+        if budget is None:
+            accounts.set_budget_context(None)
+            return
+        # The liability picker needs names and kinds, including unavailable links, but no monthly plans.
+        categories = {
+            key: {"name": category.get("name", key), "kind": category.get("kind")}
+            for key, category in budget.categories.items()
+        }
+        accounts.set_budget_context({**budget.account_roles(), "categories": categories})
 
     def _edit_account_budget(self, account: str, choice: object) -> None:
         """
@@ -929,7 +956,6 @@ class SetupPage(QWidget):
             else self._messages.get(kind, "")
         )
         self.save_status.setVisible(bool(self.save_status.text()))
-        self._update_summary()
         self.section_labels_changed.emit({
             item: _section_name(item) + (" *" if item in dirty_kinds else "") for item in self.kinds
         })

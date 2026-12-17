@@ -32,22 +32,18 @@ from aurum.database.reviews import (
     discard_review, list_guidance_cases, load_guidance_assessments, submit_review,
 )
 from aurum.finance.accounts import AccountType, load_accounts
-from aurum.finance.budget import (
-    BudgetProjector, BudgetSettings, budget_transaction_counts,
-    _validate_settings as validate_budget_settings,
-)
+from aurum.finance.budget import BudgetProjector, budget_transaction_counts
 from aurum.finance.dates import reporting_month
 from aurum.finance.investments import holdings_as_of, price_symbol
 from aurum.finance.manual import ManualInput
 from aurum.finance.reports import ReportSettings, build_reports, load_report_settings, resolve_period
-from aurum.finance.securities import load_securities
 from aurum.gui.theme import resolve_gui_theme
 from aurum.workflows.analysis import build_analysis_history
 from aurum.workflows.configuration import (
-    initialise_workspace, read_configuration, save_configurations, validate_configuration_changes,
+    initialise_workspace, load_workspace_models, save_configurations, validate_configuration_changes,
 )
 from aurum.workflows.security_validation import validate_security_symbols
-from aurum.workflows.editing import apply_journal_edit, editor_snapshot, load_journal_edit
+from aurum.workflows.editing import EditorRead, apply_journal_edit, editor_snapshot, load_journal_edit
 from aurum.workflows.opening import load_bank_openings, save_bank_opening
 from aurum.workflows.journal import (
     DEFAULT_MODEL, JournalRead, journal_snapshot, learn_from_reviews, process_journal,
@@ -76,6 +72,7 @@ class WorkspaceService:
         self.database = self.data / "aurum.sqlite3"
         self._prepared_statements = {}
         self._statement_metadata = {}
+        self._display_models = None
         self._bank_connections = {}
         self._bank_sync_error = ""
 
@@ -101,9 +98,11 @@ class WorkspaceService:
         if connection_token:
             self._bank_connections.pop(connection_token, None)
 
-    def snapshot(self, month: str, *, include_activity: bool = False, cancelled=None) -> dict:
+    def snapshot(
+        self, month: str, *, include_activity: bool = False, include_analysis: bool = False, cancelled=None,
+    ) -> dict:
         """
-        Read the working month and, if visible, full activity from the same read-only transaction.
+        Read the working month and any visible history from the same read-only transaction.
         """
         period = resolve_period([], month=month)
         missing = [
@@ -132,7 +131,7 @@ class WorkspaceService:
         if missing:
             return result
         try:
-            accounts, securities, budget = self._models()
+            accounts, securities, budget = self._models(reuse=True)
             settings = load_report_settings(self.config / "reports.yaml", accounts)
             result["owner_name"] = settings.owner_name
             output = resolve_output_directory(settings, self.root)
@@ -222,6 +221,17 @@ class WorkspaceService:
                         key: value for key, value in record.items() if key != "source_hash"
                     })
                 result["imports"] = list(history.values())
+                if include_analysis:
+                    # Hand off detached inputs to the cancellable history job after releasing SQLite.
+                    try:
+                        result["analysis_inputs"] = {
+                            "entries": entries, "accounts": accounts, "securities": securities,
+                            "settings": settings, "budget": budget, "opening_entry_ids": opening_ids,
+                            "quotes": load_market_history(connection, self.root, period.cutoff),
+                        }
+                    except (OSError, ValueError, sqlite3.Error):
+                        # Let Analysis retry separately so the other pages remain available.
+                        pass
                 if include_activity:
                     # A cancelled or unavailable history must leave the valid monthly view usable.
                     try:
@@ -262,9 +272,11 @@ class WorkspaceService:
         if action == "load_activity_history":
             return self._load_activity_history(cancelled)
         if action == "load_analysis":
-            return self._load_analysis(month, cancelled)
+            return self._load_analysis(month, cancelled, payload.get("inputs"))
         if action == "update_analysis_prices":
-            return self._update_analysis_prices(month, payload["start"], progress, cancelled)
+            return self._update_analysis_prices(
+                month, payload["start"], progress, cancelled, payload.get("holdings"),
+            )
         if action == "initialise":
             initialise_workspace(self.root)
             return {"message": "Workspace ready. Add your bank and category accounts in Setup."}
@@ -285,7 +297,8 @@ class WorkspaceService:
                 "data": [dict(asdict(result), source_path=str(result.source_path), path=str(result.path))
                          for result in results],
             }
-        accounts, securities, budget = self._models()
+        editor_actions = {"open_entry_editor", "open_manual_editor", "reload_manual_editor"}
+        accounts, securities, budget = self._models(reuse=action in editor_actions)
         if action == "import_statements":
             results = import_statements(
                 payload["paths"], accounts, self.database, managed_folder=self.data / "bank_statements",
@@ -315,12 +328,14 @@ class WorkspaceService:
                 "paths": list(map(str, result.paths)), "draft_reasons": reasons,
                 "report_view": result.view_snapshot,
             }
-        editor_actions = {"open_entry_editor", "open_manual_editor", "reload_manual_editor"}
         with closing(self._connection(read_only=action in editor_actions)) as connection:
             if action in editor_actions:
                 connection.execute("BEGIN")
                 period = resolve_period([], month=month)
-                snapshot = editor_snapshot(connection, accounts, payload.get("manual_entry_id"))
+                editor_read = EditorRead(connection, accounts)
+                snapshot = editor_snapshot(
+                    connection, accounts, payload.get("manual_entry_id"), snapshot=editor_read,
+                )
                 record = next((
                     row for row in snapshot["manuals"]
                     if row["manual_entry_id"] == payload.get("manual_entry_id")
@@ -351,6 +366,7 @@ class WorkspaceService:
                         securities=securities, budget=budget, manual_id=payload.get("manual_entry_id"),
                         source_ids=sources, date=initial_date,
                         replace_unposted_sources=replace_sources, manual_revision=expected_manual_revision,
+                        snapshot=editor_read,
                     )
                 context["transactions"] = snapshot["transactions"]
                 from aurum.database.bank_feeds import feed_snapshot
@@ -468,7 +484,7 @@ class WorkspaceService:
         """
         Read the activity lists together without widening the workspace's reporting period.
         """
-        accounts, securities, budget = self._models()
+        accounts, securities, budget = self._models(reuse=True)
         settings = load_report_settings(self.config / "reports.yaml", accounts)
         with closing(self._connection(read_only=True)) as connection:
             connection.execute("BEGIN")
@@ -508,47 +524,58 @@ class WorkspaceService:
             activity["investment_reviews_error"] = error_message(error)
         return None if cancelled and cancelled() else activity
 
-    def _load_analysis(self, month: str, cancelled) -> dict:
+    def _load_analysis(self, month: str, cancelled, inputs: dict | None = None) -> dict:
         """
-        Load the selected historical ledger and quote cache in one read-only database snapshot.
+        Use the visible refresh's inputs or take a fresh read when opening Analysis independently.
         """
         period = resolve_period((), month=month)
-        accounts, securities, budget = self._models()
-        settings = load_report_settings(self.config / "reports.yaml", accounts)
         stopped = {"message": "History loading stopped. Refresh to try again."}
         if cancelled():
             return stopped
-        with closing(self._connection(read_only=True)) as connection:
-            connection.execute("BEGIN")
-            entries = load_journal_entries(connection, accounts, securities=securities)
-            if cancelled():
-                return stopped
-            openings = load_opening_entry_ids(connection)
-            quotes = load_market_history(connection, self.root, period.cutoff)
+        if inputs is None:
+            accounts, securities, budget = self._models(reuse=True)
+            settings = load_report_settings(self.config / "reports.yaml", accounts)
+            with closing(self._connection(read_only=True)) as connection:
+                connection.execute("BEGIN")
+                entries = load_journal_entries(connection, accounts, securities=securities)
+                if cancelled():
+                    return stopped
+                inputs = {
+                    "entries": entries, "accounts": accounts, "securities": securities,
+                    "settings": settings, "budget": budget,
+                    "opening_entry_ids": load_opening_entry_ids(connection),
+                    "quotes": load_market_history(connection, self.root, period.cutoff),
+                }
         try:
-            history = build_analysis_history(
-                entries, accounts, securities, settings, budget, period, quotes=quotes,
-                opening_entry_ids=openings, cancelled=cancelled,
-            )
+            history = build_analysis_history(period=period, cancelled=cancelled, **inputs)
         except InterruptedError:
             return stopped
         if cancelled():
             return stopped
-        has_securities = any(
-            line.investment is not None for entry in entries if entry.date <= period.cutoff
-            for line in entry.lines
+        # Price checks for this chart need the trade dates and units, including closed positions.
+        trades = tuple(
+            entry for entry in inputs["entries"] if entry.date <= period.cutoff
+            and any(line.investment is not None for line in entry.lines)
         )
-        return {"analysis": history, "month": month, "has_securities": has_securities}
+        return {
+            "analysis": history, "month": month, "has_securities": bool(trades),
+            "holdings": (trades, inputs["securities"]) if trades else None,
+        }
 
-    def _update_analysis_prices(self, month: str, start: date, progress, cancelled) -> dict:
+    def _update_analysis_prices(
+        self, month: str, start: date, progress, cancelled, holdings: tuple | None = None,
+    ) -> dict:
         """
-        Fill missing closes for the visible dates, releasing the accounting read before any provider request.
+        Check coverage for the displayed history without holding SQLite open during provider requests.
         """
         period = resolve_period((), month=month)
-        accounts, securities, _ = self._models()
-        with closing(self._connection(read_only=True)) as connection:
-            connection.execute("BEGIN")
-            entries = load_journal_entries(connection, accounts, securities=securities)
+        if holdings is None:
+            accounts, securities, _ = self._models(reuse=True)
+            with closing(self._connection(read_only=True)) as connection:
+                connection.execute("BEGIN")
+                entries = load_journal_entries(connection, accounts, securities=securities)
+        else:
+            entries, securities = holdings
         update = update_market_history(
             self.root, entries, securities, start, period.cutoff, progress=progress, cancelled=cancelled,
         )
@@ -587,15 +614,14 @@ class WorkspaceService:
             "message": "Settings saved without Yahoo verification." if warnings else "Settings saved.",
         }
 
-    def _models(self) -> tuple:
+    def _models(self, *, reuse: bool = False) -> tuple:
         """
-        Validate saved definitions without initializing IDs as a side effect of visiting a screen.
+        Share validated settings between display reads. Writes always reload saved definitions.
         """
-        accounts = load_accounts(self.config / "accounts.yaml", initialise_ids=False)
-        securities = load_securities(self.config / "securities.yaml", initialise_ids=False)
-        budget = BudgetSettings.model_validate(read_configuration(self.root, "budget").data)
-        validate_budget_settings(budget, accounts)
-        return accounts, securities, budget
+        models = load_workspace_models(self.root, self._display_models if reuse else None)
+        if reuse:
+            self._display_models = models
+        return models.accounts, models.securities, models.budget
 
     def _redbark(
         self, action: str, payload: dict, month: str, progress, cancelled, *, connection_locked: bool = False,
